@@ -16,7 +16,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  TEMPL_VERSION: v0.3.1020
   TAILWIND_VERSION: v3.4.17
   GOVULNCHECK_VERSION: v1.10.0
 
@@ -37,7 +36,7 @@ jobs:
           cache: true
 
       - name: Install templ code generator
-        run: go install github.com/a-h/templ/cmd/templ@${TEMPL_VERSION}
+        run: go install "github.com/a-h/templ/cmd/templ@$(go list -m -f '{{.Version}}' github.com/a-h/templ)"
 
       - name: Check generated templ code is committed
         run: |

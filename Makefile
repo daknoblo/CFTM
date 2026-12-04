@@ -5,7 +5,7 @@
 BINARY      := bin/cftm
 PKG         := ./...
 TEMPL       := templ
-TEMPL_VERSION := v0.3.1020
+TEMPL_VERSION := $(shell go list -m -f '{{.Version}}' github.com/a-h/templ)
 TAILWIND    := ./bin/tailwindcss
 TAILWIND_VERSION := v3.4.17
 CSS_INPUT   := internal/web/assets/input.css
