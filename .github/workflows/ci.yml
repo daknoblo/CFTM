@@ -18,7 +18,7 @@ concurrency:
 env:
   TEMPL_VERSION: v0.3.1020
   TAILWIND_VERSION: v3.4.17
-  GOVULNCHECK_VERSION: v1.1.4
+  GOVULNCHECK_VERSION: v1.10.0
 
 jobs:
   verify:
