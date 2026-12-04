@@ -11,6 +11,10 @@ make tools                     # installs the templ CLI
 make tailwind                  # downloads the Tailwind CLI into ./bin
 ```
 
+The templ generator version follows `go.mod` in both `make tools` and CI.
+After updating the templ dependency, run `make tools generate css` and commit
+the regenerated files together with the dependency update.
+
 ## Everyday commands
 
 ```sh
