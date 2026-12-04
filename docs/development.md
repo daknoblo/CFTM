@@ -2,9 +2,9 @@
 
 ## Prerequisites
 
-- Go 1.26
+- Go 1.27.4 or newer
 - `templ` CLI and the standalone Tailwind CLI, both installed by `make tools`
-- `golangci-lint` v2 (`brew install golangci-lint`)
+- `golangci-lint` v2.15.0 or newer (`brew install golangci-lint`)
 
 ```sh
 make tools                     # installs the templ CLI

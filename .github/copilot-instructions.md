@@ -5,7 +5,7 @@ API and renders a server-side dashboard.
 
 ## Language and runtime
 
-- Go 1.26, module `github.com/daknoblo/CFTM` (the repository name is uppercase).
+- Go 1.27.4, module `github.com/daknoblo/CFTM` (the repository name is uppercase).
 - `CGO_ENABLED=0` everywhere; SQLite is `modernc.org/sqlite`, never `mattn/go-sqlite3`.
 - Blank-import `_ "time/tzdata"` so `TZ` works on distroless.
 
