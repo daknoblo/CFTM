@@ -3,7 +3,7 @@
 # ---- Build stage ----
 # Run the Go compiler on the runner's NATIVE architecture and cross-compile for
 # the requested target platform. CGO is off and modernc SQLite is pure Go.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS build
 WORKDIR /src
 ENV CGO_ENABLED=0
 
@@ -30,7 +30,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 RUN mkdir -p /out/appdata
 
 # ---- Runtime stage ----
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 WORKDIR /
 COPY --from=build /out/cftm /cftm
 COPY --from=build --chown=65532:65532 /out/appdata /appdata
