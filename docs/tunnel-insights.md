@@ -78,10 +78,14 @@ What that means in practice:
 - **There is no past.** Only what is said while CFTM listens is known.
 - **A session keeps one processor core busy** on the machine that runs
   `cloudflared`. Its `streamLogs` loop polls without waiting
-  (`management/service.go`); measured with version 2026.12.2, an open session
-  without a single log line used 0.94 of a core. That is why CFTM records five
-  minutes and then pauses for fifteen. A lasting problem shows up in every
+  (`management/service.go`, the same from 2026.10.4 to 2026.12.2); an open session
+  without a single log line used 0.9 to 1.0 of a core. That is why CFTM records
+  five minutes and then pauses for fifteen. A lasting problem shows up in every
   session, a short one may be missed.
+- **The ratio of session and pause is a hard limit** per connector. Everything
+  counts: failed attempts, sessions that break off, and the time `cloudflared` may
+  stay busy after a connection was lost. Every minute of that is followed by three
+  minutes of rest with the defaults, also across restarts of CFTM.
 - `CFTM_LOGS_PAUSE=0` records without a pause, at the price of that core per
   connector. `CFTM_LOGS_TUNNELS` limits recording to the tunnels that matter.
 - **Under load lines are lost.** `cloudflared` buffers 30 lines per session and
@@ -91,16 +95,31 @@ What that means in practice:
   records, the *Live logs* of the Cloudflare dashboard may be refused, or may take
   the session over. CFTM then stays away for five minutes.
 - Every connector is recorded, at most ten at the same time.
+- **Silence is normal.** On a quiet tunnel nothing arrives for minutes, not even
+  the pings `cloudflared` sends. CFTM sends its own, but the answer may come from
+  Cloudflare's edge and only proves that much. So at the end of a session it stops
+  the stream and sends a message `cloudflared` does not know. `cloudflared` repeats
+  it in its answer, which proves that it was there on this very connection the
+  whole time.
+- **That leaves a line in the journal of `cloudflared`** after every session:
+  `invalid client message type was provided: CFTM ended its log session, this is
+  not an error`. A plain close would be quieter, but it neither proves anything nor
+  reliably stops the loop.
 - Recording costs one API request per session and connector and never more than
   20 per five minutes. Failures are retried after 30 seconds, then less and less
   often up to 15 minutes.
 
 The connectors of a tunnel are recorded in the same minutes, and tunnels take
-turns. With more than ten connectors some have to wait, which counts as a gap. The page shows which part of the last 24 hours was recorded and why the
-rest is missing: a planned pause, a refused token, a lost connection, or CFTM not
-running. A moment only counts as recorded if every connector that CFTM knows to
-have run then was listened to. A connector that came and went between two polls
-stays unnoticed.
+turns. With more than ten connectors some have to wait, which counts as a gap.
+The page shows which part of the last 24 hours was recorded and why the rest is
+missing: a planned pause, a refused token, a lost connection, or CFTM not running.
+A moment only counts as recorded if every connector that CFTM knows to have run
+then was listened to. A connector that came and went between two polls stays
+unnoticed.
+
+If `cloudflared` neither logged anything nor answered at the end, the time is shown
+as *silent and unconfirmed*, neither as recorded nor as a gap: probably nothing
+happened, but CFTM cannot know.
 
 ### What is stored
 
@@ -199,6 +218,8 @@ provider.
 The tests and the demo use a scripted log server and a scripted model. Not
 covered by them:
 
+- how Cloudflare's edge passes on the end of a session; if the answer of
+  `cloudflared` gets lost there, silent sessions stay unconfirmed,
 - that Cloudflare accepts the token with the permission above,
 - whether the dashboard and CFTM push each other out of the log session, which
   depends on the identity Cloudflare puts into the management token,

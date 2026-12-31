@@ -19,11 +19,15 @@ type Gap struct {
 
 // Coverage says which part of a window was recorded.
 type Coverage struct {
-	Window   Span
+	Window Span
+	// Recorded is when cloudflared was known to be listened to.
 	Recorded []Span
-	Gaps     []Gap
-	// Share is the recorded part of the window, from 0 to 1.
-	Share float64
+	// Silent is when a stream was open without a sign of cloudflared. Either
+	// nothing was logged, or it did not arrive.
+	Silent []Span
+	Gaps   []Gap
+	// Share and SilentShare are parts of the window, from 0 to 1.
+	Share, SilentShare float64
 	// Bursts counts the seconds in which cloudflared probably dropped lines.
 	Bursts int
 	Lines  int
@@ -38,8 +42,7 @@ const openGrace = 30 * time.Second
 // or the moment recording stopped.
 func CoverageOf(sessions []store.LogSession, connectors []store.Connector, from, to time.Time) Coverage {
 	c := Coverage{Window: Span{from, to}}
-	byConnector := map[string][]Span{}
-	var all []Span
+	open, confirmed := map[string][]Span{}, map[string][]Span{}
 	// alive is when a connector ran, as far as it is known.
 	alive := map[string]Span{}
 	for _, s := range sessions {
@@ -49,8 +52,8 @@ func CoverageOf(sessions []store.LogSession, connectors []store.Connector, from,
 		c.Lines += s.Lines
 		c.Bursts += s.Bursts
 		span := Span{s.StartedAt, s.EndedAt}
-		all = append(all, span)
-		byConnector[s.ConnectorID] = append(byConnector[s.ConnectorID], span)
+		open[s.ConnectorID] = append(open[s.ConnectorID], span)
+		confirmed[s.ConnectorID] = append(confirmed[s.ConnectorID], Span{s.StartedAt, s.ConfirmedAt})
 		life, known := alive[s.ConnectorID]
 		if !known {
 			life = span
@@ -64,26 +67,41 @@ func CoverageOf(sessions []store.LogSession, connectors []store.Connector, from,
 		alive[connector.ID] = Span{connector.RunAt, to}
 	}
 
-	recorded := merge(all, from, to)
-	for id, life := range alive {
-		for _, span := range merge([]Span{life}, from, to) {
-			missing := invert(merge(byConnector[id], span.From, span.To), span.From, span.To)
-			recorded = intersect(recorded, invert(missing, from, to))
-		}
-	}
-
-	c.Recorded = recorded
-	var total time.Duration
-	for _, s := range recorded {
-		total += s.To.Sub(s.From)
-	}
+	listened := together(open, alive, from, to)
+	c.Recorded = together(confirmed, alive, from, to)
+	c.Silent = intersect(listened, invert(c.Recorded, from, to))
 	if window := to.Sub(from); window > 0 {
-		c.Share = float64(total) / float64(window)
+		c.Share = float64(total(c.Recorded)) / float64(window)
+		c.SilentShare = float64(total(c.Silent)) / float64(window)
 	}
-	for _, s := range invert(recorded, from, to) {
+	for _, s := range invert(listened, from, to) {
 		c.Gaps = append(c.Gaps, explain(sessions, s)...)
 	}
 	return c
+}
+
+// together returns when every connector that was alive has a span.
+func together(spans map[string][]Span, alive map[string]Span, from, to time.Time) []Span {
+	var all []Span
+	for _, s := range spans {
+		all = append(all, s...)
+	}
+	out := merge(all, from, to)
+	for id, life := range alive {
+		for _, span := range merge([]Span{life}, from, to) {
+			missing := invert(merge(spans[id], span.From, span.To), span.From, span.To)
+			out = intersect(out, invert(missing, from, to))
+		}
+	}
+	return out
+}
+
+func total(spans []Span) time.Duration {
+	var sum time.Duration
+	for _, s := range spans {
+		sum += s.To.Sub(s.From)
+	}
+	return sum
 }
 
 // explain names what ended the last session before a gap, and divides the gap

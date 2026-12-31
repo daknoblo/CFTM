@@ -91,6 +91,9 @@
   .beat-recorded {
     @apply bg-sky-500/80;
   }
+  .beat-silent {
+    @apply bg-slate-500/50;
+  }
   .beat-partial {
     @apply bg-sky-500/30;
   }

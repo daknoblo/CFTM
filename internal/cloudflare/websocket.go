@@ -20,8 +20,8 @@ import (
 )
 
 // This is the receiving half of RFC 6455 and no more: one text message is sent,
-// text messages are read, pings are answered. net/http already performs the
-// upgrade, so a dependency would only add what is not used here.
+// text messages are read, pings are sent and answered. net/http already performs
+// the upgrade, so a dependency would only add what is not used here.
 
 const (
 	wsOpContinuation = 0x0
@@ -37,9 +37,12 @@ const (
 	maxWSControl = 125
 
 	wsHandshakeTimeout = 20 * time.Second
-	// wsSilence is how long the connection may stay quiet. cloudflared pings
-	// every 15 seconds, so more than a minute of silence means it is gone.
-	wsSilence = 70 * time.Second
+	wsWriteTimeout     = 5 * time.Second
+	// wsPingInterval is how often this side asks for a sign of life. The pings
+	// cloudflared sends do not arrive here, so silence alone means nothing.
+	wsPingInterval = 20 * time.Second
+	// wsMissedPings is how many answers in a row may be missing.
+	wsMissedPings = 3
 )
 
 var errWSProtocol = errors.New("websocket protocol error")
@@ -55,12 +58,15 @@ func (e *wsCloseError) Error() string {
 }
 
 type wsConn struct {
-	rwc      io.ReadWriteCloser
-	br       *bufio.Reader
-	watchdog *time.Timer
-	silence  time.Duration
-	// heard is when the last frame arrived, in Unix nanoseconds.
-	heard atomic.Int64
+	rwc io.ReadWriteCloser
+	br  *bufio.Reader
+	// heard is when the last frame arrived and spoken when the last message did,
+	// in Unix nanoseconds. A frame may come from Cloudflare's edge, a message only
+	// from cloudflared.
+	heard, spoken atomic.Int64
+	// answers says that the other side answers pings at all.
+	answers atomic.Bool
+	done    chan struct{}
 
 	writeMu   sync.Mutex
 	closeOnce sync.Once
@@ -68,7 +74,7 @@ type wsConn struct {
 
 // dialWS upgrades a connection. A refused upgrade returns the response status
 // with a nil connection. Errors never contain the URL, which carries the token.
-func dialWS(ctx context.Context, transport http.RoundTripper, target *url.URL, header http.Header) (*wsConn, int, error) {
+func dialWS(ctx context.Context, transport http.RoundTripper, target *url.URL, header http.Header, ping time.Duration) (*wsConn, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, wsHandshakeTimeout)
 	defer cancel()
 
@@ -108,20 +114,47 @@ func dialWS(ctx context.Context, transport http.RoundTripper, target *url.URL, h
 		_ = resp.Body.Close()
 		return nil, resp.StatusCode, errors.New("the log stream did not complete the websocket handshake")
 	}
-	c := &wsConn{rwc: rwc, br: bufio.NewReader(rwc), silence: wsSilence}
-	c.heard.Store(time.Now().UnixNano())
-	c.watchdog = time.AfterFunc(c.silence, func() { _ = rwc.Close() })
+	c := &wsConn{rwc: rwc, br: bufio.NewReader(rwc), done: make(chan struct{})}
+	now := time.Now().UnixNano()
+	c.heard.Store(now)
+	c.spoken.Store(now)
+	go c.keepAlive(ping)
 	return c, resp.StatusCode, nil
+}
+
+// keepAlive notices a dead connection. An answer only proves that Cloudflare's
+// edge is there. A side that never answered a ping is not judged by it.
+func (c *wsConn) keepAlive(interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.done:
+			return
+		case <-ticker.C:
+		}
+		if c.answers.Load() && time.Since(time.Unix(0, c.heard.Load())) > wsMissedPings*interval+interval/2 {
+			_ = c.rwc.Close()
+			return
+		}
+		if c.writeWithin(wsWriteTimeout, wsOpPing, nil) != nil {
+			return
+		}
+	}
+}
+
+// writeWithin drops the connection if the write hangs on a dead peer.
+func (c *wsConn) writeWithin(limit time.Duration, opcode byte, payload []byte) error {
+	stop := time.AfterFunc(limit, func() { _ = c.rwc.Close() })
+	defer stop.Stop()
+	return c.write(opcode, payload)
 }
 
 // close says goodbye and drops the connection. It is safe to call twice.
 func (c *wsConn) close() {
 	c.closeOnce.Do(func() {
-		c.watchdog.Stop()
-		// The write must not hang on a dead peer.
-		stop := time.AfterFunc(time.Second, func() { _ = c.rwc.Close() })
-		_ = c.write(wsOpClose, []byte{0x03, 0xE8})
-		stop.Stop()
+		close(c.done)
+		_ = c.writeWithin(time.Second, wsOpClose, []byte{0x03, 0xE8})
 		_ = c.rwc.Close()
 	})
 }
@@ -159,7 +192,6 @@ func (c *wsConn) readText() ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		c.watchdog.Reset(c.silence)
 		c.heard.Store(time.Now().UnixNano())
 
 		switch opcode {
@@ -169,6 +201,7 @@ func (c *wsConn) readText() ([]byte, error) {
 			}
 			continue
 		case wsOpPong:
+			c.answers.Store(true)
 			continue
 		case wsOpClose:
 			closed := &wsCloseError{Code: 1005}
@@ -195,6 +228,7 @@ func (c *wsConn) readText() ([]byte, error) {
 			if !utf8.Valid(message) {
 				return nil, errWSProtocol
 			}
+			c.spoken.Store(time.Now().UnixNano())
 			return message, nil
 		}
 	}

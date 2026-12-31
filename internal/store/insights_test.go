@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strings"
 	"testing"
 	"time"
 )
@@ -31,7 +30,7 @@ func TestMigrationFromTheVersionBefore(t *testing.T) {
 	}
 	exec(`CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`)
 	for _, name := range names {
-		if strings.Contains(name, "/0006") || strings.Contains(name, "/0007") {
+		if name >= "migrations/0006" {
 			continue
 		}
 		body, err := migrationsFS.ReadFile(name)

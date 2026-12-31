@@ -43,6 +43,9 @@ type Session struct {
 	// Start is the first message of the client.
 	Start string
 
+	edge  *Edge
+	began time.Time
+
 	conn net.Conn
 	br   *bufio.Reader
 }
@@ -55,10 +58,23 @@ type Edge struct {
 	UpgradeStatus int
 	// Serve scripts a session. The connection closes when it returns.
 	Serve func(s *Session)
+	// Unreachable plays a cloudflared that is gone while Cloudflare's edge still
+	// holds the connection and answers pings.
+	Unreachable bool
+	// NoPong leaves pings unanswered.
+	NoPong bool
 
 	mu       sync.Mutex
 	tokens   int
 	sessions int
+	busy     time.Duration
+}
+
+// Busy returns how long cloudflared was occupied with sessions that have ended.
+func (e *Edge) Busy() time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.busy
 }
 
 // TokenRequests returns how many tokens were asked for.
@@ -128,7 +144,7 @@ func (e *Edge) handleLogs(w http.ResponseWriter, r *http.Request) {
 
 	e.mu.Lock()
 	e.sessions++
-	s := &Session{Number: e.sessions, ConnectorID: r.URL.Query().Get("connector_id"), conn: conn, br: rw.Reader}
+	s := &Session{Number: e.sessions, ConnectorID: r.URL.Query().Get("connector_id"), edge: e, conn: conn, br: rw.Reader}
 	e.mu.Unlock()
 
 	_, start, err := s.Read()
@@ -136,6 +152,8 @@ func (e *Edge) handleLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Start = string(start)
+	s.began = time.Now()
+	defer s.idle()
 	if e.Serve != nil {
 		e.Serve(s)
 	}
@@ -178,27 +196,37 @@ func (s *Session) Close(code int, reason string) {
 	s.Frame(true, 0x8, append(binary.BigEndian.AppendUint16(nil, uint16(n)), reason...))
 }
 
-// Wait holds the session open with pings, as cloudflared does, until the client
-// goes away.
+// Wait holds the session open in silence until the client ends it. As on the real
+// way through Cloudflare no ping ever arrives at the client. cloudflared answers
+// a message it does not know by closing the connection.
 func (s *Session) Wait() {
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				s.Frame(true, 0x9, nil)
-			}
-		}
-	}()
 	for {
-		if op, _, err := s.Read(); err != nil || op == 0x8 {
+		op, payload, err := s.Read()
+		switch {
+		case err != nil || op == 0x8:
+			return
+		case op == 0x9 && !s.edge.NoPong:
+			s.Frame(true, 0xA, payload)
+		case op == 0x1 && !s.edge.Unreachable:
+			var message struct{ Type string }
+			_ = json.Unmarshal(payload, &message)
+			if message.Type == "stop_streaming" {
+				s.idle()
+				continue
+			}
+			s.Close(1003, "invalid client message type was provided: "+message.Type)
 			return
 		}
+	}
+}
+
+// idle marks the end of the busy loop.
+func (s *Session) idle() {
+	s.edge.mu.Lock()
+	defer s.edge.mu.Unlock()
+	if !s.began.IsZero() {
+		s.edge.busy += time.Since(s.began)
+		s.began = time.Time{}
 	}
 }
 

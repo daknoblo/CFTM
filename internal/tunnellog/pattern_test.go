@@ -135,7 +135,7 @@ func TestBatchUnderLoad(t *testing.T) {
 func TestCoverageOf(t *testing.T) {
 	at := func(minute int) time.Time { return time.Unix(0, 0).Add(time.Duration(minute) * time.Minute) }
 	session := func(connector string, from, to int, reason string) store.LogSession {
-		return store.LogSession{ConnectorID: connector, StartedAt: at(from), EndedAt: at(to), EndReason: reason}
+		return store.LogSession{ConnectorID: connector, StartedAt: at(from), EndedAt: at(to), ConfirmedAt: at(to), EndReason: reason}
 	}
 	tests := []struct {
 		name       string
@@ -189,5 +189,22 @@ func TestBatchFoldsAPortScan(t *testing.T) {
 	got := b.Take()
 	if len(got) != 2 || got[0].Count != 500 || got[1].Count != 500 {
 		t.Errorf("patterns = %+v, want two with 500 lines each", got)
+	}
+}
+
+// An open connection is no proof that anybody listened at the other end.
+func TestCoverageKeepsSilenceApart(t *testing.T) {
+	at := func(minute int) time.Time { return time.Unix(0, 0).Add(time.Duration(minute) * time.Minute) }
+	sessions := []store.LogSession{
+		{ConnectorID: "a", StartedAt: at(0), EndedAt: at(40), ConfirmedAt: at(10), EndReason: "pause"},
+		{ConnectorID: "a", StartedAt: at(60), EndedAt: at(100), ConfirmedAt: at(100)},
+		{ConnectorID: "b", StartedAt: at(0), EndedAt: at(100), ConfirmedAt: at(100)},
+	}
+	c := CoverageOf(sessions, []store.Connector{{ID: "a"}, {ID: "b"}}, at(0), at(100))
+	if fmt.Sprintf("%.2f %.2f", c.Share, c.SilentShare) != "0.50 0.30" || len(c.Silent) != 1 || !c.Silent[0].From.Equal(at(10)) {
+		t.Errorf("recorded %.2f, silent %.2f %v, want 0.50 and 0.30 from minute 10", c.Share, c.SilentShare, c.Silent)
+	}
+	if len(c.Gaps) != 1 || !c.Gaps[0].From.Equal(at(40)) {
+		t.Errorf("gaps = %+v, want only the pause", c.Gaps)
 	}
 }

@@ -145,6 +145,7 @@ type wirePayload struct {
 type wireRecording struct {
 	Enabled bool `json:"enabled"`
 	Percent int  `json:"percent_of_last_24h_recorded"`
+	Silent  int  `json:"percent_of_last_24h_silent_and_unconfirmed"`
 	Partial bool `json:"counts_are_lower_bounds"`
 }
 
@@ -177,7 +178,7 @@ func Build(in Input) Facts {
 	payload := wirePayload{
 		Now: stamp(in.Now), Tunnel: private(in.Tunnel.Name), Status: scrub.Printable(in.Tunnel.Status, 20),
 		Latest: scrub.Printable(in.LatestRelease, 20), Evidence: []wireEvidence{}, Ingress: []wireRule{}, Cloudflared: []string{},
-		Recording: wireRecording{Enabled: in.LogsEnabled, Percent: int(in.Coverage.Share * 100), Partial: in.Coverage.Share < 1 || in.Coverage.Bursts > 0},
+		Recording: wireRecording{Enabled: in.LogsEnabled, Percent: int(in.Coverage.Share * 100), Silent: int(in.Coverage.SilentShare * 100), Partial: in.Coverage.Share < 1 || in.Coverage.Bursts > 0},
 		Reference: wireReference{EdgePort: 7844, OriginDownStatus: 502, NoConnectorError: 1033, ExpectedConnection: collector.ExpectedConnections},
 	}
 	for _, c := range in.Connectors {

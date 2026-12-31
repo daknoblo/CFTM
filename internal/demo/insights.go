@@ -161,8 +161,12 @@ func backfillLogs(ctx context.Context, st *store.Store, now time.Time, from, to 
 					reason = "the connection was lost"
 				}
 				at := start.Add(time.Duration(i) * (demoSession + demoPause))
+				confirmed := at.Add(demoSession)
+				if tunnelID == tunnelEdge && hour > 4 && hour <= 6 {
+					confirmed = at
+				}
 				if _, err := st.StartLogSession(ctx, store.LogSession{
-					TunnelID: tunnelID, ConnectorID: connectorID, StartedAt: at, EndedAt: at.Add(demoSession), EndReason: reason,
+					TunnelID: tunnelID, ConnectorID: connectorID, StartedAt: at, EndedAt: at.Add(demoSession), ConfirmedAt: confirmed, EndReason: reason,
 				}); err != nil {
 					return err
 				}
