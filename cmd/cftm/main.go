@@ -17,15 +17,18 @@ import (
 
 	_ "time/tzdata" // makes TZ work on distroless images
 
+	"github.com/daknoblo/CFTM/internal/ai"
 	"github.com/daknoblo/CFTM/internal/cloudflare"
 	"github.com/daknoblo/CFTM/internal/collector"
 	"github.com/daknoblo/CFTM/internal/config"
+	"github.com/daknoblo/CFTM/internal/insights"
 	"github.com/daknoblo/CFTM/internal/logbuf"
 	"github.com/daknoblo/CFTM/internal/notify"
 	"github.com/daknoblo/CFTM/internal/prober"
 	"github.com/daknoblo/CFTM/internal/release"
 	"github.com/daknoblo/CFTM/internal/server"
 	"github.com/daknoblo/CFTM/internal/store"
+	"github.com/daknoblo/CFTM/internal/tunnellog"
 	"github.com/daknoblo/CFTM/internal/version"
 )
 
@@ -67,11 +70,16 @@ func run() error {
 		}
 	}()
 
-	cf := cloudflare.New(cfg.AccountID, cfg.APIToken, cloudflare.WithLogger(logger))
+	cfOpts := []cloudflare.Option{cloudflare.WithLogger(logger)}
+	if cfg.LogsEnabled && cfg.LogsAPIToken == "" {
+		cfOpts = append(cfOpts, cloudflare.WithLogStreaming())
+	}
+	cf := cloudflare.New(cfg.AccountID, cfg.APIToken, cfOpts...)
 	coll := collector.New(cf, st, collector.Config{
 		PollInterval:       cfg.PollInterval,
 		ConfigRefreshEvery: cfg.ConfigRefreshEvery,
 		RetentionDays:      cfg.RetentionDays,
+		LogRetentionDays:   cfg.LogsRetentionDays,
 		ExpectedCountries:  toSet(cfg.ExpectedCountries),
 	}, logger)
 
@@ -112,6 +120,7 @@ func run() error {
 		AccessLoginsEnabled: cfg.AccessLoginsEnabled,
 		AccessLoginsWindow:  cfg.AccessLoginsWindow,
 		OriginsEnabled:      cfg.OriginsEnabled,
+		LogsSeparateToken:   cfg.LogsAPIToken != "",
 		ExpectedPublic:      toSet(cfg.ExpectedPublic),
 	}, logger)
 	if err != nil {
@@ -120,6 +129,12 @@ func run() error {
 	if cfg.ReleaseCheckEnabled {
 		srv = srv.WithReleaseChecker(release.New())
 	}
+
+	recorder, assessor, err := newInsights(cfg, cf, coll, st, logger)
+	if err != nil {
+		return fmt.Errorf("configuration: %w", err)
+	}
+	srv = srv.WithInsights(recorder, assessor)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -145,6 +160,12 @@ func run() error {
 	}
 	if cfg.OriginsEnabled {
 		spawn(func() { coll.RunRequestOrigins(ctx, cfg.OriginsInterval, cfg.OriginsWindow) })
+	}
+	if recorder != nil {
+		spawn(func() { recorder.Run(ctx) })
+	}
+	if assessor != nil {
+		spawn(func() { assessor.Run(ctx) })
 	}
 	if activeProber != nil {
 		spawn(func() { coll.RunProbes(ctx, activeProber, cfg.ProbeInterval) })
@@ -184,6 +205,34 @@ func run() error {
 	wg.Wait()
 
 	return runErr
+}
+
+// newInsights builds log recording and AI assessments. Either is nil when off.
+func newInsights(cfg config.Config, cf *cloudflare.Client, coll *collector.Collector, st *store.Store, logger *slog.Logger) (*tunnellog.Recorder, *insights.Service, error) {
+	var recorder *tunnellog.Recorder
+	if cfg.LogsEnabled {
+		if cfg.LogsAPIToken != "" {
+			cf = cloudflare.New(cfg.AccountID, cfg.LogsAPIToken, cloudflare.WithLogger(logger), cloudflare.WithLogStreamingOnly())
+		}
+		recorder = tunnellog.NewRecorder(cf, st, tunnellog.Config{
+			Level: cfg.LogsLevel, Session: cfg.LogsSession, Pause: cfg.LogsPause, Tunnels: cfg.LogsTunnels,
+			RetentionDays: cfg.LogsRetentionDays, MaxPatterns: cfg.LogsMaxPatterns,
+		}, coll.RecordLogAccess, logger)
+	}
+	if !cfg.AIEnabled {
+		return recorder, nil, nil
+	}
+	client, err := ai.New(ai.Config{
+		Azure: cfg.Azure, Endpoint: cfg.AIEndpoint, APIKey: cfg.AIAPIKey, Model: cfg.AIModel, MaxOutputTokens: cfg.AIMaxOutputTokens,
+	}, logger)
+	if err != nil {
+		return nil, nil, err
+	}
+	return recorder, insights.New(client, st, recorder, insights.Config{
+		Interval: cfg.AIInterval, MonthlyBudget: cfg.AIMonthlyBudget,
+		PriceInput: cfg.AIPriceInput, PriceOutput: cfg.AIPriceOutput, SendHostnames: cfg.AISendHostnames,
+		LogRetention: time.Duration(cfg.LogsRetentionDays) * 24 * time.Hour,
+	}, logger), nil
 }
 
 // healthcheck backs the container HEALTHCHECK; distroless has no curl.

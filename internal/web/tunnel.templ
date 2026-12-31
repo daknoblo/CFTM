@@ -15,6 +15,9 @@ templ TunnelPage(l Layout, d TunnelDetail) {
 		@TunnelQualityCard(d.Quality)
 		@tunnelFacts(d)
 		@tunnelFindings(d)
+		if d.Insights.Enabled {
+			@TunnelInsights(d.Insights)
+		}
 		@tunnelConnectors(d.Connectors)
 		@tunnelConnections(d.Connections)
 		@tunnelIngress(d.Ingress)

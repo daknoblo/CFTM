@@ -79,6 +79,16 @@ func run(out, base, addr string) error {
 		return err
 	}
 
+	recorder, assessor, stopInsights, err := demo.SeedInsights(ctx, st, coll, logger)
+	if err != nil {
+		return err
+	}
+	defer stopInsights()
+	srv = srv.WithInsights(recorder, assessor)
+	if err := demo.Assess(ctx, st, assessor); err != nil {
+		return err
+	}
+
 	if addr != "" {
 		logger.Info("serving demo", "addr", addr)
 		httpServer := &http.Server{
@@ -101,6 +111,6 @@ func run(out, base, addr string) error {
 	if err := demo.Export(srv.Handler(), ids, out, base); err != nil {
 		return err
 	}
-	logger.Info("exported demo site", "dir", out, "pages", len(ids)+6)
+	logger.Info("exported demo site", "dir", out, "pages", len(ids)+8)
 	return nil
 }

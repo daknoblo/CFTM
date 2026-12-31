@@ -156,6 +156,8 @@ var permissionAreas = []struct {
 		"No origin countries for traffic an Access bypass policy waves through"},
 	{collector.CapLoginAnalytics, "Access login analytics", true,
 		"No origin countries for login attempts"},
+	{collector.CapTunnelLogs, "Live tunnel logs", true,
+		"No log patterns, and assessments know only findings and checks"},
 }
 
 // permissions reports what the token was actually allowed to read. The states
@@ -206,6 +208,10 @@ func (s *Server) switchedOff(key string) (string, bool) {
 	case collector.CapAccessApps, collector.CapServiceTokens:
 		if !s.cfg.AuditEnabled {
 			return "CFTM_ACCESS_AUDIT_ENABLED is false", true
+		}
+	case collector.CapTunnelLogs:
+		if s.recorder == nil {
+			return "CFTM_LOGS_ENABLED is false", true
 		}
 	case collector.CapAccessLogins:
 		if !s.cfg.AccessLoginsEnabled {
@@ -276,6 +282,8 @@ func (s *Server) features() []web.FeatureState {
 		logins,
 		origins,
 		notifications,
+		s.logsFeature(),
+		s.aiFeature(),
 	}
 }
 

@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/daknoblo/CFTM/internal/foundry"
 )
 
 // minPollInterval guards the shared Cloudflare API budget: the global limit is
@@ -67,6 +69,28 @@ type Config struct {
 	// ExpectedCountries lists the origins that are normal here, so only a
 	// genuinely new one is worth an event.
 	ExpectedCountries []string
+
+	LogsEnabled bool
+	// LogsAPIToken is an optional second token that is used for log streams only.
+	LogsAPIToken      string
+	LogsLevel         string
+	LogsSession       time.Duration
+	LogsPause         time.Duration
+	LogsTunnels       []string
+	LogsRetentionDays int
+	LogsMaxPatterns   int
+
+	AIEnabled         bool
+	Azure             foundry.Identity
+	AIEndpoint        string
+	AIAPIKey          string
+	AIModel           string
+	AIInterval        time.Duration
+	AIMonthlyBudget   float64
+	AIPriceInput      float64
+	AIPriceOutput     float64
+	AIMaxOutputTokens int
+	AISendHostnames   bool
 }
 
 // Load reads the configuration from the environment and validates it.
@@ -156,6 +180,7 @@ func Load() (Config, error) {
 	if c.AccessLoginsWindow, err = envDuration("CFTM_ACCESS_LOGINS_WINDOW", 24*time.Hour); err != nil {
 		fail("%w", err)
 	}
+	c.loadInsights(fail)
 	switch c.NotifyMinSeverity {
 	case "info", "warning", "critical":
 	default:
@@ -172,6 +197,67 @@ func Load() (Config, error) {
 	}
 
 	return c, errors.Join(errs...)
+}
+
+// loadInsights reads the settings of log recording and AI assessments.
+func (c *Config) loadInsights(fail func(string, ...any)) {
+	var err error
+	c.LogsAPIToken = strings.TrimSpace(os.Getenv("CFTM_LOGS_API_TOKEN"))
+	c.LogsLevel = strings.ToLower(envString("CFTM_LOGS_LEVEL", "warn"))
+	c.LogsTunnels = envList("CFTM_LOGS_TUNNELS")
+	c.Azure = foundry.IdentityFromEnv(os.Getenv)
+	c.AIEndpoint = strings.TrimSpace(os.Getenv("CFTM_AI_ENDPOINT"))
+	c.AIAPIKey = strings.TrimSpace(os.Getenv("CFTM_AI_API_KEY"))
+	c.AIModel = strings.TrimSpace(os.Getenv("CFTM_AI_MODEL"))
+
+	if c.LogsEnabled, err = envBool("CFTM_LOGS_ENABLED", false); err != nil {
+		fail("%w", err)
+	}
+	switch c.LogsLevel {
+	case "info", "warn", "error":
+	case "debug":
+		fail("CFTM_LOGS_LEVEL cannot be debug: at that level cloudflared logs the headers and cookies of every request")
+	default:
+		fail("CFTM_LOGS_LEVEL must be info, warn or error, got %q", c.LogsLevel)
+	}
+	if c.LogsSession, err = envDuration("CFTM_LOGS_SESSION", 5*time.Minute); err != nil {
+		fail("%w", err)
+	} else if c.LogsSession < time.Minute || c.LogsSession > 55*time.Minute {
+		fail("CFTM_LOGS_SESSION must be between 1m and 55m, got %s", c.LogsSession)
+	}
+	if c.LogsPause, err = envOptionalDuration("CFTM_LOGS_PAUSE", 15*time.Minute); err != nil {
+		fail("%w", err)
+	}
+	if c.LogsRetentionDays, err = envInt("CFTM_LOGS_RETENTION_DAYS", 14, 1); err != nil {
+		fail("%w", err)
+	}
+	if c.LogsMaxPatterns, err = envInt("CFTM_LOGS_MAX_PATTERNS", 200, 10); err != nil {
+		fail("%w", err)
+	}
+
+	if c.AIEnabled, err = envBool("CFTM_AI_ENABLED", false); err != nil {
+		fail("%w", err)
+	}
+	if c.AISendHostnames, err = envBool("CFTM_AI_SEND_HOSTNAMES", true); err != nil {
+		fail("%w", err)
+	}
+	if c.AIInterval, err = envOptionalDuration("CFTM_AI_INTERVAL", 0); err != nil {
+		fail("%w", err)
+	} else if c.AIInterval > 0 && c.AIInterval < time.Hour {
+		fail("CFTM_AI_INTERVAL must be off or at least 1h, got %s", c.AIInterval)
+	}
+	if c.AIMaxOutputTokens, err = envInt("CFTM_AI_MAX_OUTPUT_TOKENS", 6000, 500); err != nil {
+		fail("%w", err)
+	}
+	if c.AIMonthlyBudget, err = envAmount("CFTM_AI_MONTHLY_BUDGET", 5); err != nil {
+		fail("%w", err)
+	}
+	if c.AIPriceInput, err = envAmount("CFTM_AI_PRICE_INPUT", 10); err != nil {
+		fail("%w", err)
+	}
+	if c.AIPriceOutput, err = envAmount("CFTM_AI_PRICE_OUTPUT", 50); err != nil {
+		fail("%w", err)
+	}
 }
 
 // DBPath returns the location of the SQLite database file.
@@ -233,6 +319,28 @@ func envDuration(key string, def time.Duration) (time.Duration, error) {
 	}
 	if v <= 0 {
 		return def, fmt.Errorf("%s must be positive, got %s", key, v)
+	}
+	return v, nil
+}
+
+// envOptionalDuration is envDuration that also accepts 0 and off.
+func envOptionalDuration(key string, def time.Duration) (time.Duration, error) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "0", "0s", "off":
+		return 0, nil
+	}
+	return envDuration(key, def)
+}
+
+// envAmount reads an amount of money.
+func envAmount(key string, def float64) (float64, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def, nil
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || !(v >= 0 && v <= 1e6) {
+		return def, fmt.Errorf("%s: invalid amount %q", key, raw)
 	}
 	return v, nil
 }

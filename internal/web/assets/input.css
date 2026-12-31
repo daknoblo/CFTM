@@ -87,6 +87,19 @@
     @apply bg-slate-500/60;
   }
 
+  /* Log recording bar on the insights section. */
+  .beat-recorded {
+    @apply bg-sky-500/80;
+  }
+  .beat-partial {
+    @apply bg-sky-500/30;
+  }
+
+  /* Data sent to a model, readable without scrolling sideways on a phone. */
+  .payload {
+    @apply mt-2 max-h-96 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-slate-950/60 p-3 font-mono text-xs text-slate-400;
+  }
+
   .table-head {
     @apply border-b border-slate-800 px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-slate-400;
   }

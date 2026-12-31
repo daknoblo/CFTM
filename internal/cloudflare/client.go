@@ -1,5 +1,5 @@
 // Package cloudflare is a read-only client for the Cloudflare Tunnel and
-// Access APIs.
+// Access APIs. Every request passes an allow list, see guard.go.
 package cloudflare
 
 import (
@@ -79,6 +79,10 @@ type Client struct {
 	backoffBase   time.Duration
 	budgetReserve int
 
+	logStreaming, logStreamingOnly bool
+	managementURL                  string
+	streamTransport                http.RoundTripper
+
 	mu          sync.RWMutex
 	rate        RateLimit
 	graphQLRate RateLimit
@@ -94,6 +98,8 @@ type request struct {
 	// graphQL calls draw on a separate quota, so their headers must not move
 	// the REST budget guard.
 	graphQL bool
+	// once disables retries for callers that pace themselves.
+	once bool
 }
 
 // Option customizes a Client.
@@ -124,6 +130,23 @@ func WithBudgetReserve(n int) Option {
 	return func(c *Client) { c.budgetReserve = n }
 }
 
+// WithLogStreaming additionally allows requesting a log-streaming token, the
+// only call that is not a read. Without it such a request never leaves.
+func WithLogStreaming() Option {
+	return func(c *Client) { c.logStreaming = true }
+}
+
+// WithLogStreamingOnly is for a separate log token: requesting a log-streaming
+// token is then the only call this client may send at all.
+func WithLogStreamingOnly() Option {
+	return func(c *Client) { c.logStreaming, c.logStreamingOnly = true, true }
+}
+
+// WithManagementURL overrides the log stream address, used by tests.
+func WithManagementURL(u string) Option {
+	return func(c *Client) { c.managementURL = u }
+}
+
 // New returns a Client for the given account.
 func New(accountID, token string, opts ...Option) *Client {
 	c := &Client{
@@ -134,11 +157,37 @@ func New(accountID, token string, opts ...Option) *Client {
 		log:           slog.Default(),
 		backoffBase:   500 * time.Millisecond,
 		budgetReserve: defaultBudgetReserve,
+		managementURL: defaultManagementURL,
 	}
 	for _, opt := range opts {
 		opt(c)
 	}
+	c.installGuard()
 	return c
+}
+
+// installGuard puts the allow list below the HTTP client, whichever was supplied.
+func (c *Client) installGuard() {
+	client := *c.httpClient
+	next := client.Transport
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	c.streamTransport = next
+
+	var allowed []allowedCall
+	if !c.logStreamingOnly {
+		allowed = readCalls(c.accountID)
+	}
+	if c.logStreaming {
+		allowed = append(allowed, logTokenCall(c.accountID))
+	}
+	base, err := url.Parse(c.baseURL)
+	if err != nil {
+		base, allowed = &url.URL{}, nil
+	}
+	client.Transport = &guard{base: base, allowed: allowed, next: next}
+	c.httpClient = &client
 }
 
 // AccountID returns the account this client is scoped to.
@@ -195,7 +244,7 @@ func (c *Client) send(ctx context.Context, req request) ([]byte, error) {
 			return body, nil
 		}
 		lastErr = err
-		if !retryable(err) {
+		if req.once || !retryable(err) {
 			return nil, err
 		}
 		c.log.Debug("cloudflare request failed, retrying",
@@ -259,7 +308,7 @@ func newAPIError(resp *http.Response, method, path string, body []byte) *APIErro
 // A 429 is deliberately excluded: the quota is blocked for a full five minutes,
 // so retrying would only burn more of the shared budget.
 func retryable(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrCallNotAllowed) {
 		return false
 	}
 	var apiErr *APIError

@@ -6,6 +6,12 @@ internal/
   cloudflare        read-only Cloudflare API client
   collector         poll loop, health signals, events, audit, probe scheduling
   prober            end-to-end HTTP checks and result classification
+  tunnellog         log sessions per connector, patterns, recorded time
+  scrub             removes personal data and credentials from log text
+  insights          facts, prompt, answer checks, cost limit, schedule
+  ai                one question to a model, Azure or OpenAI-compatible
+  foundry           finds Azure deployments, shared with other projects
+  fakeedge          scripted log server for tests and the demo
   release           latest cloudflared version from the GitHub API
   store             SQLite persistence, status history, uptime
   server            routes, middleware, view builders, JSON API
@@ -26,11 +32,17 @@ flowchart LR
     P -->|hostnames from ingress| CF2[Cloudflare edge]
     P -->|results| S
     S --> V[view builder]
+    CF -->|live logs, optional| R[recorder]
+    R -->|scrubbed patterns| S
+    S --> I[insights]
+    I <-->|facts, checked answer| M[model]
+    I --> S
     V --> U[templ + htmx UI]
     V --> A[JSON API]
 ```
 
-The collector only writes; the HTTP layer only reads. Nothing is cached in
+The collector only writes; the HTTP layer only reads, apart from muting and from
+queueing an assessment. Nothing is cached in
 memory between requests apart from the collector's own status, so a page always
 reflects what is actually in the database.
 
@@ -55,6 +67,11 @@ reachable. The Cloudflare API is therefore the only available source.
 | `GET /accounts/{id}/access/logs/access_requests` | Access authentication log |
 | `GET /zones?account.id={id}` | Which zone serves a hostname |
 | `POST /graphql` | Request origins by country |
+| `POST /accounts/{id}/cfd_tunnel/{tid}/management` | Short-lived token for the live log, only with `CFTM_LOGS_ENABLED` |
+| `GET wss://management.argotunnel.com/logs` | Live log of one connector |
+
+This table is enforced: `internal/cloudflare/guard.go` rejects every other
+request before it is sent. A new endpoint has to be added there as well.
 
 The tunnel list already embeds `connections[]`, so status, data center and
 origin IP cost no extra request.
@@ -94,6 +111,7 @@ cumulatively across the dashboard, API keys and every token.
 | Ingress configuration, on drift or every 10th cycle | 3 | 0.3 % |
 | Access audit, hourly burst | 41 | 3.4 % |
 | Request origins, hourly, one zone list plus a query per zone | 3 | 0.3 % |
+| Log recording, one token per session and connector, off by default | ≤ 1 | 0.1 % |
 | **Total, steady state / with audit burst** | **~44 / ~85** | **3.7 % / 7 %** |
 
 The client parses the `Ratelimit` response header, stores the remaining quota
@@ -163,6 +181,8 @@ visible as excluded markers without inflating either success or failure rates.
   `Sec-Fetch-Site` and `Origin`, so no per-form tokens are needed.
 - Probes never follow redirects, only request `/`, only target hostnames from
   the ingress inventory and cap the response body at 8 KiB.
+- Tunnel logs are scrubbed before they are stored and again before they are sent
+  to a model, see [tunnel-insights.md](tunnel-insights.md).
 - Service token secrets are redacted from probe error messages and are never
   serialized into the API or the UI.
 - Request paths are stripped of control characters before logging.

@@ -23,6 +23,7 @@ const (
 	CapZones          = "zones"
 	CapZoneAnalytics  = "zone_analytics"
 	CapLoginAnalytics = "login_analytics"
+	CapTunnelLogs     = "tunnel_logs"
 )
 
 // Capability states.
@@ -57,6 +58,8 @@ func RequiredPermission(key string) string {
 		return "Zone : Zone : Read"
 	case CapZoneAnalytics:
 		return "Zone : Analytics : Read"
+	case CapTunnelLogs:
+		return "Account : Cloudflare Tunnel : Edit"
 	case CapLoginAnalytics:
 		return "Account : Account Analytics : Read"
 	default:
@@ -99,6 +102,11 @@ func (c *Collector) record(ctx context.Context, key string, err error) {
 	if err := c.store.SetMeta(ctx, MetaCapabilities, string(snapshot), time.Now()); err != nil {
 		c.log.Warn("caching capabilities failed", "err", err)
 	}
+}
+
+// RecordLogAccess stores whether the token was allowed to open a log stream.
+func (c *Collector) RecordLogAccess(ctx context.Context, err error) {
+	c.record(ctx, CapTunnelLogs, err)
 }
 
 // isForbidden reports a missing permission. The Analytics API answers those

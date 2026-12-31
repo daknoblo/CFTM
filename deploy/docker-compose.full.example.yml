@@ -67,6 +67,40 @@ services:
       - CFTM_PROBE_CONCURRENCY=4
       - CFTM_ACCESS_CLIENT_ID=${CFTM_ACCESS_CLIENT_ID}
       - CFTM_ACCESS_CLIENT_SECRET=${CFTM_ACCESS_CLIENT_SECRET}
+
+      # --- Tunnel insights ----------------------------------------------------
+      # Read docs/tunnel-insights.md first. Recording needs the permission
+      # Account : Cloudflare Tunnel : Edit and keeps a processor core busy on the
+      # cloudflared host while a session is open.
+      - CFTM_LOGS_ENABLED=false
+      # Optional second token, so the one above can stay read-only.
+      - CFTM_LOGS_API_TOKEN=${CFTM_LOGS_API_TOKEN:-}
+      - CFTM_LOGS_LEVEL=warn
+      # Tunnel names, comma-separated. Empty records all of them.
+      - CFTM_LOGS_TUNNELS=
+      - CFTM_LOGS_SESSION=5m
+      - CFTM_LOGS_PAUSE=15m
+      - CFTM_LOGS_RETENTION_DAYS=14
+      - CFTM_LOGS_MAX_PATTERNS=200
+      - CFTM_AI_ENABLED=false
+      # Either Azure AI Foundry ...
+      - AZURE_RESOURCE_ID=${AZURE_RESOURCE_ID:-}
+      - AZURE_TENANT_ID=${AZURE_TENANT_ID:-}
+      - AZURE_CLIENT_ID=${AZURE_CLIENT_ID:-}
+      - AZURE_CLIENT_SECRET=${AZURE_CLIENT_SECRET:-}
+      # ... or an OpenAI-compatible service.
+      - CFTM_AI_ENDPOINT=
+      - CFTM_AI_API_KEY=${CFTM_AI_API_KEY:-}
+      # Empty selects the most current deployment in Azure.
+      - CFTM_AI_MODEL=
+      # For example 24h. Only tunnels with new data are assessed.
+      - CFTM_AI_INTERVAL=off
+      - CFTM_AI_SEND_HOSTNAMES=true
+      # USD per month and per million tokens. Set the prices of your model.
+      - CFTM_AI_MONTHLY_BUDGET=5
+      - CFTM_AI_PRICE_INPUT=10
+      - CFTM_AI_PRICE_OUTPUT=50
+      - CFTM_AI_MAX_OUTPUT_TOKENS=6000
     volumes:
       - cftm-data:/appdata
     # Runtime hardening; the image cannot set any of this for you. The binary

@@ -28,7 +28,8 @@ assertion library.
 ## Configuration and secrets
 
 - Every setting comes from the environment. Secrets are read only there.
-- `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCESS_CLIENT_SECRET` and similar must
+- `CLOUDFLARE_API_TOKEN`, `CFTM_LOGS_API_TOKEN`, `AZURE_CLIENT_SECRET`,
+  `CFTM_AI_API_KEY`, `CFTM_ACCESS_CLIENT_SECRET` and similar must
   never be stored, logged, rendered or serialized. `server_test.go` asserts this.
 
 ## HTTP layer
@@ -52,6 +53,16 @@ assertion library.
   and every other token. Keep new calls out of the per-cycle path where
   possible, and prefer data already embedded in the tunnel list response.
 - Never retry a 429.
+- CFTM never changes anything in the account. Every request has to be on the
+  allow list in `internal/cloudflare/guard.go`; the log token is the only entry
+  that is not a read.
+
+## Tunnel logs and AI
+
+- Log text goes through `internal/scrub` before it is stored or sent. Host names
+  only come from the ingress configuration, never from a request.
+- The model gets facts and returns text. Figures and evidence are written by
+  CFTM, and an answer is only shown after `insights.Check`.
 
 ## Testing
 

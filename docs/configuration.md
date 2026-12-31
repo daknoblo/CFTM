@@ -209,6 +209,37 @@ The measurement includes the CFTM host's route to Cloudflare. Real link RTT,
 network jitter and packet loss require a separate measurement source at the
 tunnel site.
 
+## Tunnel insights
+
+Recording the live logs of the tunnels and having a model explain them. Read
+[tunnel-insights.md](tunnel-insights.md) first: it needs a stronger token
+permission and puts load on the machines that run `cloudflared`.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `CFTM_LOGS_ENABLED` | `false` | Record warnings and errors from the live tunnel logs |
+| `CFTM_LOGS_API_TOKEN` | — | Separate token for log streams; without it `CLOUDFLARE_API_TOKEN` is used |
+| `CFTM_LOGS_LEVEL` | `warn` | `info`, `warn` or `error`, including everything above |
+| `CFTM_LOGS_TUNNELS` | — | Comma-separated tunnel names to record; empty means all |
+| `CFTM_LOGS_SESSION` | `5m` | Length of a recording session, `1m` to `55m` |
+| `CFTM_LOGS_PAUSE` | `15m` | Pause between two sessions, `0` records without a pause |
+| `CFTM_LOGS_RETENTION_DAYS` | `14` | Age at which log patterns that no longer occur are deleted |
+| `CFTM_LOGS_MAX_PATTERNS` | `200` | Different messages kept per tunnel, at least `10` |
+| `CFTM_AI_ENABLED` | `false` | Assess tunnels with a language model |
+| `AZURE_RESOURCE_ID` | — | Resource ID of an Azure AI Foundry or Azure OpenAI resource |
+| `AZURE_TENANT_ID` | — | Tenant of the app registration |
+| `AZURE_CLIENT_ID` | — | Client ID of the app registration |
+| `AZURE_CLIENT_SECRET` | — | Client secret of the app registration |
+| `CFTM_AI_ENDPOINT` | — | OpenAI-compatible service, for example `https://api.example.com/v1`; only used without the `AZURE_` variables |
+| `CFTM_AI_API_KEY` | — | Key for `CFTM_AI_ENDPOINT` |
+| `CFTM_AI_MODEL` | — | Deployment, `account/deployment` or model name; empty selects the most current one in Azure |
+| `CFTM_AI_INTERVAL` | `off` | Assess every tunnel this often if there is new data, at least `1h` |
+| `CFTM_AI_SEND_HOSTNAMES` | `true` | `false` replaces tunnel, host and service names by numbers |
+| `CFTM_AI_MONTHLY_BUDGET` | `5` | Most that may be spent per calendar month (UTC), in USD |
+| `CFTM_AI_PRICE_INPUT` | `10` | Price of a million input tokens in USD |
+| `CFTM_AI_PRICE_OUTPUT` | `50` | Price of a million output tokens in USD |
+| `CFTM_AI_MAX_OUTPUT_TOKENS` | `6000` | Longest answer including reasoning, at least `500` |
+
 ## Request origins
 
 | Variable | Default | Description |

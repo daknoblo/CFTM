@@ -65,6 +65,9 @@ error banner instead of crashing, which is also covered by a test.
 | --- | --- |
 | `cloudflare` | `httptest` server with real API fixtures: pagination, 429, budget guard, envelope errors |
 | `store` | Temporary SQLite file; uptime is verified against a hand-computed figure |
+| `tunnellog` | Scripted log server over a real websocket: reconnects, pauses, missing permission, other viewers, request limit |
+| `scrub` | Tables of what must not survive, plus a fuzz test |
+| `insights` | Scripted model: broken and hostile answers, injected instructions, cost limit |
 | `collector` | Fake Cloudflare API; asserts persisted snapshots, emitted events and that the configuration fetch is skipped when nothing changed |
 | `prober` | `httptest` with a proxy transport so any hostname resolves locally; covers classification, redirect handling, hostname validation and secret redaction |
 | `server` | Full handler stack: every route, security headers, ETag revalidation, JSON payloads and a credential-leak check |

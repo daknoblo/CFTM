@@ -13,6 +13,7 @@ const shots = [
   { name: "tunnel", follow: "a[href^='/tunnels/']" },
   { name: "ingress", path: "/ingress" },
   { name: "audit", path: "/audit" },
+  { name: "insights", path: "/tunnels/8c5d0e71-2b93-4f18-a6e2-7d4b9c3a1e50", clip: "#insights" },
   { name: "events", path: "/events" },
 ];
 
@@ -46,7 +47,8 @@ for (const shot of shots) {
 
   // app.js localizes the timestamps after load.
   await page.waitForTimeout(300);
-  await page.screenshot({ path: `${outDir}/${shot.name}.png`, fullPage: true });
+  const path = `${outDir}/${shot.name}.png`;
+  await (shot.clip ? page.locator(shot.clip).screenshot({ path }) : page.screenshot({ path, fullPage: true }));
   console.log(`captured ${shot.name} (${heading})`);
 }
 

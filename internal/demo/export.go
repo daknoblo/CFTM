@@ -16,7 +16,7 @@ import (
 
 // pages are the routes the exporter walks. Partials and the JSON API are left
 // out: without a server there is nothing to poll.
-var pages = []string{"/", "/ingress", "/audit", "/events", "/notifications", "/logs", "/about"}
+var pages = []string{"/", "/ingress", "/audit", "/insights", "/events", "/notifications", "/logs", "/about"}
 
 // Export renders the whole UI to dir as a static site. basePath is the prefix
 // the site is served under, "/CFTM" for a GitHub Pages project site.
@@ -70,6 +70,7 @@ func checkLinks(bodies map[string]string, written map[string]bool, basePath stri
 				continue
 			}
 			// rootURL captures the path without its leading slash.
+			target, _, _ = strings.Cut(target, "#")
 			if !written["/"+target] {
 				return fmt.Errorf("demo: %s links to /%s, which no page was exported for", route, target)
 			}
@@ -121,7 +122,11 @@ func rewrite(body, basePath string) string {
 		attr, rest := parts[1], parts[2]
 		// Directory-style links so index.html resolves without a rewrite rule.
 		if !strings.HasPrefix(rest, "static/") && rest != "" && !strings.Contains(rest, "?") {
-			rest += "/"
+			page, fragment, anchored := strings.Cut(rest, "#")
+			rest = page + "/"
+			if anchored {
+				rest += "#" + fragment
+			}
 		}
 		return attr + `="` + basePath + "/" + rest + `"`
 	})
