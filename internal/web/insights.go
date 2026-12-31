@@ -58,11 +58,13 @@ type InsightAI struct {
 type LogRecording struct {
 	Enabled bool `json:"enabled"`
 	// Covered is false for a tunnel left out by CFTM_LOGS_TUNNELS.
-	Covered   bool          `json:"covered"`
-	Level     string        `json:"level,omitempty"`
-	Forbidden bool          `json:"forbidden"`
-	TokenName string        `json:"-"`
-	Percent   float64       `json:"recordedPercent"`
+	Covered   bool    `json:"covered"`
+	Level     string  `json:"level,omitempty"`
+	Forbidden bool    `json:"forbidden"`
+	TokenName string  `json:"-"`
+	Percent   float64 `json:"recordedPercent"`
+	// Silent is the part in which a stream was open without a sign of cloudflared.
+	Silent    float64       `json:"silentPercent"`
 	Lines     int           `json:"lines"`
 	Bursts    int           `json:"bursts"`
 	Segments  []LogSegment  `json:"-"`
@@ -76,7 +78,9 @@ type LogRecording struct {
 // LogSegment is one bucket of the recording bar.
 type LogSegment struct {
 	Share float64
-	Label string
+	// Silent is the part that was listened to without a sign of cloudflared.
+	Silent float64
+	Label  string
 }
 
 // LogGap sums up the time not recorded for one reason.
@@ -169,6 +173,7 @@ type InsightTunnel struct {
 	Assessed time.Time
 	Covered  bool
 	Percent  float64
+	Silent   float64
 	Errors   int
 }
 
@@ -203,6 +208,8 @@ func SegmentClass(s LogSegment) string {
 		return "beat beat-recorded"
 	case s.Share > 0:
 		return "beat beat-partial"
+	case s.Silent > 0:
+		return "beat beat-silent"
 	default:
 		return "beat"
 	}

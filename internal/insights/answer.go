@@ -49,7 +49,7 @@ Rules:
 - Use only hostnames, services, ports and versions that appear in the data.
 - Do not write links, web addresses or IP addresses. Do not suggest downloading, deleting or uninstalling anything or running scripts.
 - "[loopback]", "[private-ip]", "[public-ip]", "[host]", "[id]" and "[text]" stand for values that were removed. Do not guess them.
-- log_recording says how much of the time was recorded. If it is little, do not conclude that a problem is over because it is not in the log.`
+- log_recording says how much of the time was recorded. In the silent and unconfirmed part it is unknown whether anything was logged. If little was recorded, do not conclude that a problem is over because it is not in the log.`
 
 // answerSchema is what the service is asked to enforce. The answer is checked
 // again here, because not every model follows it.

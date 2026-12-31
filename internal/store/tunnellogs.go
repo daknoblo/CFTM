@@ -33,6 +33,9 @@ type LogSession struct {
 	ConnectorID string
 	StartedAt   time.Time
 	EndedAt     time.Time
+	// ConfirmedAt is until when cloudflared itself was known to be there. Later on
+	// the stream was open, but it may have ended nowhere.
+	ConfirmedAt time.Time
 	Lines       int
 	// Bursts counts seconds in which cloudflared probably dropped lines.
 	Bursts    int
@@ -162,10 +165,10 @@ func (s *Store) LogPatterns(ctx context.Context, tunnelID string, recentSince ti
 // StartLogSession records that a stream was opened.
 func (s *Store) StartLogSession(ctx context.Context, session LogSession) (int64, error) {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO log_sessions (tunnel_id, connector_id, started_at, ended_at, lines, bursts, end_reason)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO log_sessions (tunnel_id, connector_id, started_at, ended_at, confirmed_at, lines, bursts, end_reason)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		session.TunnelID, session.ConnectorID, toUnix(session.StartedAt), toUnix(session.EndedAt),
-		session.Lines, session.Bursts, session.EndReason)
+		toUnix(session.ConfirmedAt), session.Lines, session.Bursts, session.EndReason)
 	if err != nil {
 		return 0, err
 	}
@@ -175,9 +178,28 @@ func (s *Store) StartLogSession(ctx context.Context, session LogSession) (int64,
 // UpdateLogSession extends a session, and ends it if a reason is given.
 func (s *Store) UpdateLogSession(ctx context.Context, session LogSession) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE log_sessions SET ended_at = ?, lines = ?, bursts = ?, end_reason = ? WHERE id = ?`,
-		toUnix(session.EndedAt), session.Lines, session.Bursts, session.EndReason, session.ID)
+		`UPDATE log_sessions SET ended_at = ?, confirmed_at = ?, lines = ?, bursts = ?, end_reason = ? WHERE id = ?`,
+		toUnix(session.EndedAt), toUnix(session.ConfirmedAt), session.Lines, session.Bursts, session.EndReason, session.ID)
 	return err
+}
+
+// SetLogRest notes until when a connector is left alone.
+func (s *Store) SetLogRest(ctx context.Context, connectorID string, until time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO log_rest (connector_id, until) VALUES (?, ?)
+		 ON CONFLICT(connector_id) DO UPDATE SET until = excluded.until`,
+		connectorID, toUnix(until.Add(time.Second)))
+	return err
+}
+
+// LogRest returns until when a connector is left alone, rounded up to a second.
+func (s *Store) LogRest(ctx context.Context, connectorID string) (time.Time, error) {
+	var until int64
+	err := s.db.QueryRowContext(ctx, `SELECT until FROM log_rest WHERE connector_id = ?`, connectorID).Scan(&until)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	return fromUnix(until), err
 }
 
 // CloseOpenLogSessions ends the sessions a previous process left open.
@@ -190,7 +212,7 @@ func (s *Store) CloseOpenLogSessions(ctx context.Context, reason string) error {
 // oldest first.
 func (s *Store) LogSessions(ctx context.Context, tunnelID string, since time.Time) ([]LogSession, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, tunnel_id, connector_id, started_at, ended_at, lines, bursts, end_reason
+		`SELECT id, tunnel_id, connector_id, started_at, ended_at, confirmed_at, lines, bursts, end_reason
 		 FROM log_sessions WHERE tunnel_id = ? AND ended_at >= ? ORDER BY started_at, id`,
 		tunnelID, toUnix(since))
 	if err != nil {
@@ -201,13 +223,13 @@ func (s *Store) LogSessions(ctx context.Context, tunnelID string, since time.Tim
 	var out []LogSession
 	for rows.Next() {
 		var (
-			l              LogSession
-			started, ended int64
+			l                         LogSession
+			started, ended, confirmed int64
 		)
-		if err := rows.Scan(&l.ID, &l.TunnelID, &l.ConnectorID, &started, &ended, &l.Lines, &l.Bursts, &l.EndReason); err != nil {
+		if err := rows.Scan(&l.ID, &l.TunnelID, &l.ConnectorID, &started, &ended, &confirmed, &l.Lines, &l.Bursts, &l.EndReason); err != nil {
 			return nil, err
 		}
-		l.StartedAt, l.EndedAt = fromUnix(started), fromUnix(ended)
+		l.StartedAt, l.EndedAt, l.ConfirmedAt = fromUnix(started), fromUnix(ended), fromUnix(confirmed)
 		out = append(out, l)
 	}
 	return out, rows.Err()
@@ -220,6 +242,7 @@ func (s *Store) PruneLogs(ctx context.Context, cutoff time.Time) error {
 			`DELETE FROM log_pattern_hours WHERE hour < ?`,
 			`DELETE FROM log_patterns WHERE last_seen < ?`,
 			`DELETE FROM log_sessions WHERE ended_at < ?`,
+			`DELETE FROM log_rest WHERE until < ?`,
 		} {
 			if _, err := tx.ExecContext(ctx, stmt, toUnix(cutoff)); err != nil {
 				return fmt.Errorf("store: prune logs: %w", err)

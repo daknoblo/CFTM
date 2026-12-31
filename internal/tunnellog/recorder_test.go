@@ -21,6 +21,9 @@ const (
 	refusedText   = unreachable + "dial tcp 127.0.0.1:8096: connect: connection refused"
 )
 
+// testPing stands for the 20 seconds between two pings.
+const testPing = 20 * time.Millisecond
+
 type fixture struct {
 	rec  *Recorder
 	st   *store.Store
@@ -51,7 +54,7 @@ func newFixture(t *testing.T, edge *fakeedge.Edge, cfg Config) *fixture {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	cf := cloudflare.New("acct", "token", cloudflare.WithBaseURL(srv.URL), cloudflare.WithHTTPClient(srv.Client()),
-		cloudflare.WithManagementURL(srv.URL+"/logs"), cloudflare.WithLogStreaming())
+		cloudflare.WithManagementURL(srv.URL+"/logs"), cloudflare.WithLogStreaming(), cloudflare.WithStreamPing(testPing))
 
 	f := &fixture{st: st, edge: edge, seen: make(chan error, 100)}
 	if cfg.Level == "" {
@@ -63,6 +66,8 @@ func newFixture(t *testing.T, edge *fakeedge.Edge, cfg Config) *fixture {
 		reconcile: 10 * time.Millisecond, flush: 10 * time.Millisecond,
 		backoffMin: 5 * time.Millisecond, backoffMax: 20 * time.Millisecond,
 		forbidden: time.Hour, yield: time.Hour, budget: time.Hour, stable: time.Hour,
+		answer: 500 * time.Millisecond, hurry: 200 * time.Millisecond,
+		lost: 20 * time.Millisecond, unanswered: 10 * time.Millisecond,
 	}
 	return f
 }
@@ -191,19 +196,101 @@ func TestRecorderNotesDowntimeAndLostConnectors(t *testing.T) {
 
 // Two connectors that started at different times have to end up in step.
 func TestRecorderKeepsConnectorsInStep(t *testing.T) {
-	r := &Recorder{cfg: Config{Session: 5 * time.Minute, Pause: 15 * time.Minute}}
-	start := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	r := &Recorder{cfg: Config{Session: 5 * time.Minute, Pause: 15 * time.Minute}, timing: defaultTiming}
+	begin := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	for minute := range 60 {
-		now := start.Add(time.Duration(minute) * time.Minute)
-		length := r.length(testTunnel, now)
-		if length <= 0 || length > r.cfg.Session {
-			t.Errorf("length at minute %d = %s, want at most a session", minute, length)
+		now := begin.Add(time.Duration(minute) * time.Minute)
+		for range 6 {
+			length := r.length(testTunnel, now)
+			if length <= 0 || length > r.cfg.Session {
+				t.Fatalf("length at %s = %s, want at most a session", now, length)
+			}
+			end := now.Add(length + 300*time.Millisecond)
+			next := r.start(testTunnel, r.restAfter(now, end))
+			if paused := next.Sub(end); paused < 3*end.Sub(now) {
+				t.Fatalf("pause after %s = %s, want three times as long", end.Sub(now), paused)
+			}
+			now = next
 		}
-		end := now.Add(length)
-		next := end.Add(r.untilWindow(testTunnel, end, 0))
-		if from, _ := r.window(testTunnel, next); !from.Equal(next) {
-			t.Errorf("session at minute %d is followed by one at %s, want the start of a window", minute, next)
+		if from, _ := r.window(testTunnel, now); now.Sub(from) > 5*time.Second {
+			t.Errorf("started at minute %d: sessions begin %s into a window, want them in step", minute, now.Sub(from))
 		}
+	}
+}
+
+// Silence for the whole session, as on a quiet tunnel: that is a full session,
+// and the answer at its end proves it.
+func TestRecorderSitsThroughSilence(t *testing.T) {
+	// Twenty minutes in terms of pings, and long enough for the resolution of the
+	// stored times.
+	const session = 60 * testPing
+	for name, tt := range map[string]struct {
+		edge      *fakeedge.Edge
+		confirmed bool
+	}{
+		"cloudflared answers at the end":        {&fakeedge.Edge{}, true},
+		"cloudflared answers, pings do not":     {&fakeedge.Edge{NoPong: true}, true},
+		"edge answers, but cloudflared is gone": {&fakeedge.Edge{Unreachable: true}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tt.edge.Serve = func(s *fakeedge.Session) { s.Wait() }
+			f := newFixture(t, tt.edge, Config{Session: session, Pause: time.Hour})
+			f.start(t)
+			eventually(t, "the planned pause", func() bool { return f.state() == "paused: "+reasonPlanned })
+			got := f.sessions(t)
+			if len(got) != 1 || got[0].EndReason != reasonPlanned || tt.edge.Sessions() != 1 {
+				t.Fatalf("sessions = %+v, want one that lasted as planned", got)
+			}
+			if busy := tt.edge.Busy(); busy < session {
+				t.Errorf("session lasted %s, want at least %s", busy, session)
+			}
+			if confirmed := got[0].ConfirmedAt.Equal(got[0].EndedAt); confirmed != tt.confirmed {
+				t.Errorf("confirmed = %v, want %v: %+v", confirmed, tt.confirmed, got[0])
+			}
+		})
+	}
+}
+
+// However sessions end, cloudflared must not be busy for more than its share.
+func TestRecorderNeverExceedsTheLoadLimit(t *testing.T) {
+	const session, pause, lingers = 100 * time.Millisecond, 300 * time.Millisecond, 300 * time.Millisecond
+	for name, edge := range map[string]*fakeedge.Edge{
+		"every session breaks off at once":  {Lingers: lingers, Serve: func(*fakeedge.Session) {}},
+		"every session breaks off later":    {Lingers: lingers, Serve: func(*fakeedge.Session) { time.Sleep(30 * time.Millisecond) }},
+		"every session lasts as planned":    {Serve: func(s *fakeedge.Session) { s.Wait() }},
+		"cloudflared never answers the end": {Lingers: lingers, Unreachable: true, Serve: func(s *fakeedge.Session) { s.Wait() }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, edge, Config{Session: session, Pause: pause})
+			f.rec.timing.stable, f.rec.timing.answer, f.rec.timing.lost = 0, 50*time.Millisecond, lingers
+			began := time.Now()
+			stop := f.start(t)
+			time.Sleep(3 * time.Second)
+			stop()
+			// The pause for the last session is still to come.
+			limit := time.Since(began)/4 + session + f.rec.timing.answer + lingers
+			if busy := edge.Busy(); edge.Sessions() < 2 || busy > limit {
+				t.Errorf("busy for %s in %d sessions, want at most %s", busy, edge.Sessions(), limit)
+			}
+		})
+	}
+}
+
+// A container that restarts all the time would otherwise start a session each time.
+func TestRecorderRestsAcrossRestarts(t *testing.T) {
+	edge := &fakeedge.Edge{Serve: func(s *fakeedge.Session) { s.Wait() }}
+	f := newFixture(t, edge, Config{Session: time.Minute, Pause: 3 * time.Minute})
+	if err := f.st.SetLogRest(t.Context(), testConnector, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	f.start(t)
+	eventually(t, "the pause", func() bool { return f.state() == "paused: "+reasonPlanned })
+	time.Sleep(50 * time.Millisecond)
+	if got := edge.TokenRequests(); got != 0 {
+		t.Errorf("token requests = %d, want none before the pause is over", got)
+	}
+	if got := f.sessions(t); len(got) != 1 || got[0].EndReason != reasonPlanned {
+		t.Errorf("sessions = %+v, want the pause as the reason nothing is recorded", got)
 	}
 }
 

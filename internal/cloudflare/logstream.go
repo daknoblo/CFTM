@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/daknoblo/CFTM/internal/version"
@@ -20,9 +21,20 @@ const defaultManagementURL = "https://management.argotunnel.com/logs"
 
 // Close codes defined in management/service.go of cloudflare/cloudflared.
 const (
-	streamClosedNormally  = 1000
-	streamSessionLimit    = 4002
+	streamClosedNormally = 1000
+	streamSessionLimit   = 4002
+	// streamClosedReason is what cloudflared says when it ends a session itself.
+	streamClosedReason = "context closed"
+	// streamUnknownMessage is the code for a message it does not know.
+	streamUnknownMessage  = 1003
 	statusNoConnectorHTTP = 530
+)
+
+const (
+	stopStreaming = `{"type":"stop_streaming"}`
+	// endRequest ends up in the journal of cloudflared as an unknown message, so
+	// it explains itself.
+	endRequest = "CFTM ended its log session, this is not an error"
 )
 
 var uuidRe = regexp.MustCompile(`^` + uuidPattern + `$`)
@@ -52,7 +64,10 @@ type LogLine struct {
 type StreamError struct {
 	Status    int // of a refused upgrade
 	CloseCode int // of a close frame
-	Err       error
+	// FromConnector is set if the end was announced by cloudflared itself and
+	// not by something in between.
+	FromConnector bool
+	Err           error
 }
 
 func (e *StreamError) Error() string { return "cloudflare: log stream: " + e.Err.Error() }
@@ -73,6 +88,8 @@ func (e *StreamError) EndedNormally() bool { return e.CloseCode == streamClosedN
 type LogStream struct {
 	conn     *wsConn
 	minLevel int
+	// asked is set once the end was requested from this side.
+	asked atomic.Bool
 }
 
 // managementToken requests the short-lived credential for a log stream.
@@ -115,7 +132,7 @@ func (c *Client) OpenLogStream(ctx context.Context, tunnelID, connectorID, level
 
 	conn, status, err := dialWS(ctx, c.streamTransport, target, http.Header{
 		"User-Agent": {"cftm/" + version.Version},
-	})
+	}, c.streamPing)
 	if err != nil {
 		return nil, &StreamError{Status: status, Err: err}
 	}
@@ -135,11 +152,34 @@ func (c *Client) OpenLogStream(ctx context.Context, tunnelID, connectorID, level
 	return &LogStream{conn: conn, minLevel: streamLevels[level]}, nil
 }
 
-// Close ends the session. It unblocks a pending Next.
-func (s *LogStream) Close() { s.conn.close() }
+// AskToEnd stops the busy loop in cloudflared and asks for a sign of life, which
+// Next reports as an error from the connector. cloudflared has no message for
+// that, but it answers an unknown one by closing the connection and repeating
+// what it did not know (readEvents in management/service.go). Nothing in between
+// understands the messages, so nothing else can give that answer. Without one
+// nobody knows whether cloudflared was still there.
+func (s *LogStream) AskToEnd() error {
+	s.asked.Store(true)
+	if err := s.conn.writeWithin(wsWriteTimeout, wsOpText, []byte(stopStreaming)); err != nil {
+		return err
+	}
+	return s.conn.writeWithin(wsWriteTimeout, wsOpText, []byte(`{"type":"`+endRequest+`"}`))
+}
 
-// LastHeard is when the other side was last known to be there.
+// Close ends the session. It unblocks a pending Next. A close frame alone does
+// not stop the loop in cloudflared, so it is told to stop streaming first.
+func (s *LogStream) Close() {
+	_ = s.conn.writeWithin(time.Second, wsOpText, []byte(stopStreaming))
+	s.conn.close()
+}
+
+// LastHeard is when anything last arrived, which proves only that Cloudflare's
+// edge was there.
 func (s *LogStream) LastHeard() time.Time { return time.Unix(0, s.conn.heard.Load()) }
+
+// LastSpoken is when cloudflared itself last sent something, or when the stream
+// was opened.
+func (s *LogStream) LastSpoken() time.Time { return time.Unix(0, s.conn.spoken.Load()) }
 
 // Next waits for the next lines.
 func (s *LogStream) Next() ([]LogLine, error) {
@@ -150,6 +190,8 @@ func (s *LogStream) Next() ([]LogLine, error) {
 		if errors.As(err, &closed) {
 			// The reason text is not repeated: it is written by the remote side.
 			streamErr.CloseCode = closed.Code
+			streamErr.FromConnector = closed.Reason == streamClosedReason || closed.Code == streamSessionLimit ||
+				s.asked.Load() && closed.Code == streamUnknownMessage && strings.Contains(closed.Reason, endRequest)
 			streamErr.Err = fmt.Errorf("closed by the other side with code %d", closed.Code)
 		}
 		return nil, streamErr

@@ -6,24 +6,26 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strings"
 	"testing"
 	"time"
 )
 
 // A database from before this feature must keep its data and gain the tables.
-func TestMigrationFromTheVersionBefore(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "old.db")
+// oldDatabase returns a database as it was before the named migration.
+func oldDatabase(t *testing.T, before string) (path string, exec func(query string, args ...any)) {
+	t.Helper()
+	path = filepath.Join(t.TempDir(), "old.db")
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = db.Close() })
 	names, err := fs.Glob(migrationsFS, "migrations/*.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
 	sort.Strings(names)
-	exec := func(query string, args ...any) {
+	exec = func(query string, args ...any) {
 		t.Helper()
 		if _, err := db.Exec(query, args...); err != nil {
 			t.Fatal(err)
@@ -31,7 +33,7 @@ func TestMigrationFromTheVersionBefore(t *testing.T) {
 	}
 	exec(`CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`)
 	for _, name := range names {
-		if strings.Contains(name, "/0006") || strings.Contains(name, "/0007") {
+		if name >= "migrations/"+before {
 			continue
 		}
 		body, err := migrationsFS.ReadFile(name)
@@ -41,11 +43,47 @@ func TestMigrationFromTheVersionBefore(t *testing.T) {
 		exec(string(body))
 		exec(`INSERT INTO schema_migrations VALUES (?, 1)`, name)
 	}
-	exec(`INSERT INTO tunnels (id, name) VALUES ('t1', 'home-lab')`)
-	exec(`INSERT INTO ignored_findings (code, tunnel_id) VALUES ('single_colo', 't1')`)
-	if err := db.Close(); err != nil {
+	return path, exec
+}
+
+// What was recorded before counts up to the last moment the old version vouched for.
+func TestMigrationKeepsOldLogSessions(t *testing.T) {
+	path, exec := oldDatabase(t, "0008")
+	exec(`INSERT INTO log_sessions (tunnel_id, started_at, ended_at) VALUES ('t1', 1000, 1300), ('t1', 2000, 2010)`)
+	s, err := Open(path)
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = s.Close() }()
+	got, err := s.LogSessions(t.Context(), "t1", time.Unix(0, 0))
+	if err != nil || len(got) != 2 || got[0].ConfirmedAt.Unix() != 1230 || got[1].ConfirmedAt.Unix() != 2000 {
+		t.Errorf("LogSessions() = %+v, %v, want them confirmed until 1230 and 2000", got, err)
+	}
+}
+
+// A migration that fails halfway must leave nothing behind that blocks the next start.
+func TestFailedMigrationLeavesNothing(t *testing.T) {
+	path, exec := oldDatabase(t, "0008")
+	exec(`INSERT INTO log_sessions (tunnel_id, started_at, ended_at) VALUES ('t1', 1000, 1300)`)
+	exec(`CREATE TRIGGER interrupt BEFORE UPDATE ON log_sessions BEGIN SELECT RAISE(ABORT, 'stopped'); END`)
+	for range 2 {
+		if s, err := Open(path); err == nil {
+			_ = s.Close()
+			t.Fatal("Open() error = nil, want the failed migration")
+		}
+	}
+	exec(`DROP TRIGGER interrupt`)
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() error = %v, want nil", err)
+	}
+	_ = s.Close()
+}
+
+func TestMigrationFromTheVersionBefore(t *testing.T) {
+	path, exec := oldDatabase(t, "0006")
+	exec(`INSERT INTO tunnels (id, name) VALUES ('t1', 'home-lab')`)
+	exec(`INSERT INTO ignored_findings (code, tunnel_id) VALUES ('single_colo', 't1')`)
 
 	for range 2 {
 		s, err := Open(path)

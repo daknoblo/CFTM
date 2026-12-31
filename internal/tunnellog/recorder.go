@@ -63,7 +63,8 @@ type Config struct {
 	Level string
 	// Session is how long one session lasts, Pause the time between two. While
 	// a session is open, cloudflared keeps a processor core busy (see
-	// docs/tunnel-insights.md), which is why recording pauses by default.
+	// docs/tunnel-insights.md). Together they limit that load: the time in which
+	// a connector is or may be busy never exceeds this ratio, whatever happens.
 	Session, Pause time.Duration
 	// Tunnels limits recording to these tunnel names, lowercase. Empty means all.
 	Tunnels []string
@@ -107,6 +108,14 @@ type timing struct {
 	backoffMin, backoffMax time.Duration
 	forbidden, yield       time.Duration
 	budget, stable         time.Duration
+	// answer is how long cloudflared has to confirm the end of a session, and
+	// hurry the same while CFTM is being stopped.
+	answer, hurry time.Duration
+	// lost is how long cloudflared is assumed to stay busy after a session whose
+	// end it did not confirm. Nothing in cloudflared limits that time; it ends when
+	// Cloudflare's edge drops the request. unanswered is the same for a session
+	// that may never have started.
+	lost, unanswered time.Duration
 }
 
 var defaultTiming = timing{
@@ -118,6 +127,8 @@ var defaultTiming = timing{
 	// Somebody is watching the log by hand. Leave them alone for a while.
 	yield:  5 * time.Minute,
 	budget: 5 * time.Minute, stable: time.Minute,
+	answer: 5 * time.Second, hurry: 2 * time.Second,
+	lost: 2 * time.Minute, unanswered: 15 * time.Second,
 }
 
 // NewRecorder returns a Recorder. The client must have been created with log
@@ -283,36 +294,78 @@ func (r *Recorder) targets(ctx context.Context) (map[target]bool, error) {
 // work runs session after session for one connector.
 func (r *Recorder) work(ctx context.Context, t target) {
 	failures := 0
+	// A restart does not reset what cloudflared has already been burdened with.
+	rest, err := r.store.LogRest(ctx, t.connectorID)
+	if err != nil {
+		r.log.Warn("reading the pause of a connector failed", "tunnel", t.tunnelID, "err", err)
+	}
 	// From here on the connector is known to run, even if no slot is free for it.
-	r.mark(ctx, t, time.Now(), reasonStarting)
+	wait, reason := time.Until(rest), reasonStarting
+	if wait > 0 {
+		reason = reasonPlanned
+	}
+	r.mark(ctx, t, time.Now(), reason)
+	if wait > 0 {
+		wait = time.Until(r.start(t.tunnelID, rest))
+		r.setStatus(t, StatePaused, reasonPlanned, time.Now().Add(wait))
+		if !sleep(ctx, wait) {
+			return
+		}
+	}
+
 	for {
 		select {
 		case r.slots <- struct{}{}:
 		case <-ctx.Done():
 			return
 		}
-		started := time.Now()
-		reason, err := r.session(ctx, t)
+		began := time.Now()
+		// Booked in full before anything is sent, in case CFTM dies meanwhile.
+		r.rest(ctx, t, r.restAfter(began, began.Add(r.cfg.Session+r.timing.answer+r.timing.lost)))
+		out := r.session(ctx, t)
+		ended := time.Now()
 		<-r.slots
+		rest := r.restAfter(began, ended.Add(out.lingers))
+		r.rest(ctx, t, rest)
 		if ctx.Err() != nil {
 			return
 		}
-		if err == nil || time.Since(started) >= r.timing.stable {
+		if out.err == nil || ended.Sub(began) >= r.timing.stable {
 			failures = 0
 		}
 
-		state, wait := r.next(err, failures)
-		if err == nil {
-			wait = r.untilWindow(t.tunnelID, time.Now(), wait)
+		state, wait := r.next(out.err, failures)
+		at := ended.Add(wait)
+		if rest.After(at) {
+			at = rest
 		}
+		at = r.start(t.tunnelID, at)
 		if state == StateWaiting {
 			failures++
-			r.log.Info("tunnel log recording interrupted", "tunnel", t.tunnelID, "reason", reason, "retryIn", wait.String())
+			r.log.Info("tunnel log recording interrupted", "tunnel", t.tunnelID, "reason", out.reason, "retryIn", time.Until(at).String())
 		}
-		r.setStatus(t, state, reason, time.Now().Add(wait))
-		if !sleep(ctx, wait) {
+		r.setStatus(t, state, out.reason, at)
+		if !sleep(ctx, time.Until(at)) {
 			return
 		}
+	}
+}
+
+// restAfter returns when a connector may be recorded again after it was, or may
+// have been, busy for a while. Failed attempts count like any other time.
+func (r *Recorder) restAfter(began, busyUntil time.Time) time.Time {
+	if r.cfg.Pause <= 0 {
+		return time.Time{}
+	}
+	return busyUntil.Add(time.Duration(float64(busyUntil.Sub(began)) * float64(r.cfg.Pause) / float64(r.cfg.Session)))
+}
+
+func (r *Recorder) rest(ctx context.Context, t target, until time.Time) {
+	if until.IsZero() {
+		return
+	}
+	if err := r.store.SetLogRest(context.WithoutCancel(ctx), t.connectorID, until); err != nil {
+		r.log.Warn("noting the pause of a connector failed", "tunnel", t.tunnelID, "err", err)
 	}
 }
 
@@ -328,17 +381,22 @@ func (r *Recorder) window(tunnelID string, at time.Time) (from, next time.Time) 
 	return from, from.Add(cycle)
 }
 
-// untilWindow turns a planned pause into the time until the next window.
-func (r *Recorder) untilWindow(tunnelID string, now time.Time, pause time.Duration) time.Duration {
+// start returns when the next session begins, given the earliest moment allowed:
+// then, if enough of a window is left, or else with the next window.
+func (r *Recorder) start(tunnelID string, earliest time.Time) time.Time {
 	if r.cfg.Pause <= 0 {
-		return pause
+		return earliest
 	}
-	_, next := r.window(tunnelID, now)
-	return next.Sub(now)
+	from, next := r.window(tunnelID, earliest)
+	if from.Add(r.cfg.Session).Sub(earliest) > r.cfg.Session/4 {
+		return earliest
+	}
+	return next
 }
 
 // length is how long a session started now lasts. Inside a window it ends with
-// the window, outside of one it is a full session that makes up for a lost one.
+// the window. Outside of one, which happens after a start or while waiting for a
+// free slot, it is a full session.
 func (r *Recorder) length(tunnelID string, now time.Time) time.Duration {
 	if r.cfg.Pause > 0 {
 		from, _ := r.window(tunnelID, now)
@@ -349,14 +407,15 @@ func (r *Recorder) length(tunnelID string, now time.Time) time.Duration {
 	return r.cfg.Session
 }
 
-// next decides how long to wait after a session.
+// next decides how long to wait after a session at least. The pause that limits
+// the load comes on top.
 func (r *Recorder) next(err error, failures int) (state string, wait time.Duration) {
 	var apiErr *cloudflare.APIError
 	var streamErr *cloudflare.StreamError
 	switch {
 	case err == nil:
 		// A second keeps two sessions apart even without a pause.
-		return StatePaused, max(r.cfg.Pause, min(time.Second, r.timing.backoffMin))
+		return StatePaused, min(time.Second, r.timing.backoffMin)
 	case errors.As(err, &apiErr) && apiErr.IsAuth():
 		return StateForbidden, r.timing.forbidden
 	case errors.Is(err, cloudflare.ErrBudgetGuard), errors.Is(err, errOpens),
@@ -402,11 +461,19 @@ func describe(err error) string {
 	return reasonFailed
 }
 
-// session records one session. It returns nil if the session lasted as planned.
-func (r *Recorder) session(ctx context.Context, t target) (reason string, err error) {
+// outcome is how a session ended. err is nil if it lasted as planned.
+type outcome struct {
+	reason string
+	err    error
+	// lingers is how long cloudflared may stay busy although the session is over.
+	lingers time.Duration
+}
+
+// session records one session.
+func (r *Recorder) session(ctx context.Context, t target) outcome {
 	if !r.mayOpen(time.Now()) {
 		r.mark(ctx, t, time.Now(), reasonBudget)
-		return reasonBudget, errOpens
+		return outcome{reason: reasonBudget, err: errOpens}
 	}
 	stream, err := r.cf.OpenLogStream(ctx, t.tunnelID, t.connectorID, r.cfg.Level)
 	if ctx.Err() == nil {
@@ -423,16 +490,22 @@ func (r *Recorder) session(ctx context.Context, t target) (reason string, err er
 		if ctx.Err() == nil {
 			r.mark(ctx, t, time.Now(), describe(err))
 		}
-		return describe(err), err
+		out := outcome{reason: describe(err), err: err}
+		var broken *cloudflare.StreamError
+		if errors.As(err, &broken) && broken.Status == 0 {
+			// The request to start may have arrived all the same.
+			out.lingers = r.timing.unanswered
+		}
+		return out
 	}
 	defer stream.Close()
 
 	// Writing what was received must survive the shutdown.
 	saveCtx := context.WithoutCancel(ctx)
 	now := time.Now()
-	record := store.LogSession{TunnelID: t.tunnelID, ConnectorID: t.connectorID, StartedAt: now, EndedAt: now}
+	record := store.LogSession{TunnelID: t.tunnelID, ConnectorID: t.connectorID, StartedAt: now, EndedAt: now, ConfirmedAt: now}
 	if record.ID, err = r.store.StartLogSession(saveCtx, record); err != nil {
-		return reasonFailed, err
+		return outcome{reason: reasonFailed, err: err, lingers: r.timing.lost}
 	}
 	length := r.length(t.tunnelID, now)
 	r.setStatus(t, StateRecording, "", now.Add(length))
@@ -455,7 +528,9 @@ func (r *Recorder) session(ctx context.Context, t target) (reason string, err er
 		}
 	}()
 
-	save := func(endReason string) {
+	// save writes down what is known. Until cloudflared says something, only the
+	// time up to its last message is confirmed.
+	save := func(endReason string, endedAt time.Time, confirmed bool) {
 		rules := r.rules(saveCtx, t.tunnelID)
 		mu.Lock()
 		patterns := batch.Take()
@@ -464,9 +539,9 @@ func (r *Recorder) session(ctx context.Context, t target) (reason string, err er
 			batch.SetRules(rules)
 		}
 		mu.Unlock()
-		record.EndedAt, record.EndReason = time.Now(), endReason
-		if endReason == reasonLost {
-			record.EndedAt = stream.LastHeard()
+		record.EndedAt, record.EndReason, record.ConfirmedAt = endedAt, endReason, stream.LastSpoken()
+		if confirmed {
+			record.ConfirmedAt = endedAt
 		}
 		if err := r.store.AddLogPatterns(saveCtx, t.tunnelID, patterns, r.cfg.MaxPatterns); err != nil {
 			r.log.Error("writing log patterns failed", "tunnel", t.tunnelID, "err", err)
@@ -476,11 +551,25 @@ func (r *Recorder) session(ctx context.Context, t target) (reason string, err er
 		}
 	}
 
-	finish := func() {
-		stream.Close()
-		if err := <-ended; err != nil {
-			r.log.Debug("tunnel log closed", "tunnel", t.tunnelID, "err", err)
+	// finish ends the session from this side and reports whether cloudflared
+	// answered. The answer comes over the very connection that was recorded, so it
+	// proves that nothing was missed in between.
+	finish := func(patience time.Duration) (confirmed bool, lingers time.Duration) {
+		answer := stream.AskToEnd()
+		if answer == nil {
+			patient := time.AfterFunc(patience, stream.Close)
+			defer patient.Stop()
+		} else {
+			stream.Close()
 		}
+		answer = <-ended
+		confirmed = fromConnector(answer)
+		r.log.Debug("tunnel log closed", "tunnel", t.tunnelID, "connector", t.connectorID, "confirmed", confirmed, "answer", answer)
+		if !confirmed {
+			// The request to stop may have been lost with the connection.
+			lingers = r.timing.lost
+		}
+		return confirmed, lingers
 	}
 
 	flush := time.NewTicker(r.timing.flush)
@@ -490,28 +579,41 @@ func (r *Recorder) session(ctx context.Context, t target) (reason string, err er
 	for {
 		select {
 		case <-flush.C:
-			save("")
+			save("", time.Now(), false)
 		case <-planned.C:
-			finish()
-			save(reasonPlanned)
-			return reasonPlanned, nil
+			at := time.Now()
+			confirmed, lingers := finish(r.timing.answer)
+			save(reasonPlanned, at, confirmed)
+			return outcome{reason: reasonPlanned, lingers: lingers}
 		case <-ctx.Done():
-			finish()
+			at := time.Now()
+			confirmed, lingers := finish(r.timing.hurry)
 			reason := reasonNotRunning
 			if errors.Is(context.Cause(ctx), errGone) {
 				reason = reasonGone
 			}
-			save(reason)
-			return reason, ctx.Err()
+			save(reason, at, confirmed)
+			return outcome{reason: reason, err: ctx.Err(), lingers: lingers}
 		case err := <-ended:
-			reason := describe(err)
-			if reason == reasonFailed || reason == reasonNoneOnline {
-				reason = reasonLost
+			out := outcome{reason: describe(err), err: err}
+			confirmed, at := fromConnector(err), time.Now()
+			if out.reason == reasonFailed || out.reason == reasonNoneOnline {
+				out.reason = reasonLost
 			}
-			save(reason)
-			return reason, err
+			if !confirmed {
+				// Nobody told cloudflared, and nobody listened since the last frame.
+				at, out.lingers = stream.LastHeard(), r.timing.lost
+			}
+			save(out.reason, at, confirmed)
+			return out
 		}
 	}
+}
+
+// fromConnector reports whether cloudflared itself announced the end.
+func fromConnector(err error) bool {
+	var streamErr *cloudflare.StreamError
+	return errors.As(err, &streamErr) && streamErr.FromConnector
 }
 
 func (r *Recorder) rules(ctx context.Context, tunnelID string) []store.IngressRule {

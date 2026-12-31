@@ -153,7 +153,8 @@ func (s *Server) logRecording(ctx context.Context, t store.Tunnel, now time.Time
 	if err != nil {
 		return out, err
 	}
-	out.Percent, out.Lines, out.Bursts = coverage.Share*100, coverage.Lines, coverage.Bursts
+	out.Percent, out.Silent = coverage.Share*100, coverage.SilentShare*100
+	out.Lines, out.Bursts = coverage.Lines, coverage.Bursts
 	out.Segments = logSegmentsOf(coverage)
 	out.Gaps = groupGaps(coverage.Gaps)
 
@@ -190,23 +191,32 @@ func logSegmentsOf(c tunnellog.Coverage) []web.LogSegment {
 	for i := range logSegments {
 		from := c.Window.From.Add(time.Duration(i) * width)
 		to := from.Add(width)
-		var recorded time.Duration
-		for _, span := range c.Recorded {
-			start, end := span.From, span.To
-			if start.Before(from) {
-				start = from
-			}
-			if end.After(to) {
-				end = to
-			}
-			if end.After(start) {
-				recorded += end.Sub(start)
-			}
+		share, silent := partOf(c.Recorded, from, to), partOf(c.Silent, from, to)
+		label := from.UTC().Format("15:04") + " UTC · " + web.FormatShare(share*100) + " recorded"
+		if silent > 0 {
+			label += ", " + web.FormatShare(silent*100) + " silent and unconfirmed"
 		}
-		share := float64(recorded) / float64(width)
-		out = append(out, web.LogSegment{Share: share, Label: from.UTC().Format("15:04") + " UTC · " + web.FormatShare(share*100) + " recorded"})
+		out = append(out, web.LogSegment{Share: share, Silent: silent, Label: label})
 	}
 	return out
+}
+
+// partOf returns which part of a stretch of time the spans cover.
+func partOf(spans []tunnellog.Span, from, to time.Time) float64 {
+	var covered time.Duration
+	for _, span := range spans {
+		start, end := span.From, span.To
+		if start.Before(from) {
+			start = from
+		}
+		if end.After(to) {
+			end = to
+		}
+		if end.After(start) {
+			covered += end.Sub(start)
+		}
+	}
+	return float64(covered) / float64(to.Sub(from))
 }
 
 func groupGaps(gaps []tunnellog.Gap) []web.LogGap {
@@ -337,7 +347,7 @@ func (s *Server) insightTunnel(ctx context.Context, snap snapshot, t store.Tunne
 		if err != nil {
 			return row, err
 		}
-		row.Percent = coverage.Share * 100
+		row.Percent, row.Silent = coverage.Share*100, coverage.SilentShare*100
 		patterns, err := s.store.LogPatterns(ctx, t.ID, snap.now.Add(-insights.Window))
 		if err != nil {
 			return row, fmt.Errorf("load log patterns: %w", err)

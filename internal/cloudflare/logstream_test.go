@@ -3,6 +3,7 @@ package cloudflare
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -14,6 +15,9 @@ import (
 	"github.com/daknoblo/CFTM/internal/fakeedge"
 )
 
+// testPing stands for the 20 seconds between two pings.
+const testPing = 20 * time.Millisecond
+
 const testConnector = "1bedc50d-42b3-473c-b108-ff3d10c0d925"
 
 func newLogClient(t *testing.T, edge *fakeedge.Edge) *Client {
@@ -23,7 +27,7 @@ func newLogClient(t *testing.T, edge *fakeedge.Edge) *Client {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return New("acct", "api-token", WithBaseURL(srv.URL), WithHTTPClient(srv.Client()),
-		WithManagementURL(srv.URL+"/logs"), WithLogStreaming(), WithBackoffBase(time.Millisecond))
+		WithManagementURL(srv.URL+"/logs"), WithLogStreaming(), WithBackoffBase(time.Millisecond), WithStreamPing(testPing))
 }
 
 func TestLogStreamDeliversLines(t *testing.T) {
@@ -173,15 +177,105 @@ func TestLogStreamRejectsBrokenFrames(t *testing.T) {
 	}
 }
 
-func TestLogStreamNoticesSilence(t *testing.T) {
+// Quiet tunnels are the normal case: no line and no ping for minutes.
+func TestLogStreamOutlastsSilence(t *testing.T) {
 	edge := &fakeedge.Edge{Serve: func(s *fakeedge.Session) { s.Wait() }}
 	stream, err := newLogClient(t, edge).OpenLogStream(t.Context(), testTunnel, testConnector, "warn")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stream.Close()
-	stream.conn.watchdog.Reset(20 * time.Millisecond)
-	if _, err := stream.Next(); err == nil {
-		t.Error("Next() error = nil, want the silent connection to be dropped")
+	go func() {
+		time.Sleep(40 * testPing)
+		_ = stream.AskToEnd()
+	}()
+	_, err = stream.Next()
+	var streamErr *StreamError
+	if !errors.As(err, &streamErr) || !streamErr.FromConnector {
+		t.Errorf("Next() error = %v, want the end that cloudflared announced", err)
+	}
+	if spoken, heard := stream.LastSpoken(), stream.LastHeard(); !heard.After(spoken) {
+		t.Errorf("last spoken %s, last heard %s, want the pongs to count as heard only", spoken, heard)
+	}
+}
+
+// Any proxy on the way may close with the same code. Only cloudflared repeats what
+// it was sent.
+func TestLogStreamNeedsTheAnswerOfTheConnector(t *testing.T) {
+	edge := &fakeedge.Edge{Serve: func(s *fakeedge.Session) {
+		for {
+			if op, _, err := s.Read(); err != nil || op == 0x1 {
+				s.Close(1003, "unsupported data")
+				return
+			}
+		}
+	}}
+	stream, err := newLogClient(t, edge).OpenLogStream(t.Context(), testTunnel, testConnector, "warn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	_ = stream.AskToEnd()
+	_, err = stream.Next()
+	var streamErr *StreamError
+	if !errors.As(err, &streamErr) || streamErr.CloseCode != 1003 || streamErr.FromConnector {
+		t.Errorf("Next() error = %+v, want an end that cloudflared did not announce", err)
+	}
+}
+
+// Nobody promises that pings are answered, so that alone proves nothing.
+func TestLogStreamOutlastsUnansweredPings(t *testing.T) {
+	edge := &fakeedge.Edge{NoPong: true, Serve: func(s *fakeedge.Session) { s.Wait() }}
+	stream, err := newLogClient(t, edge).OpenLogStream(t.Context(), testTunnel, testConnector, "warn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan error, 1)
+	go func() { _, err := stream.Next(); ended <- err }()
+	select {
+	case err := <-ended:
+		t.Errorf("Next() error = %v, want the stream to stay open", err)
+	case <-time.After(40 * testPing):
+	}
+	stream.Close()
+}
+
+func TestLogStreamNoticesThatAnswersStop(t *testing.T) {
+	edge := &fakeedge.Edge{Serve: func(s *fakeedge.Session) {
+		for range 3 {
+			if _, payload, err := s.Read(); err != nil || !s.Frame(true, 0xA, payload) {
+				return
+			}
+		}
+		// From here on the connection is open, but dead.
+		time.Sleep(100 * testPing)
+	}}
+	stream, err := newLogClient(t, edge).OpenLogStream(t.Context(), testTunnel, testConnector, "warn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	started := time.Now()
+	if _, err := stream.Next(); err == nil || time.Since(started) > 50*testPing {
+		t.Errorf("Next() error = %v after %s, want the dead connection to be noticed", err, time.Since(started))
+	}
+}
+
+// A close frame alone leaves the loop in cloudflared running.
+func TestLogStreamCloseStopsStreamingFirst(t *testing.T) {
+	got := make(chan string, 2)
+	edge := &fakeedge.Edge{Serve: func(s *fakeedge.Session) {
+		for range 2 {
+			op, payload, _ := s.Read()
+			got <- fmt.Sprintf("%d %s", op, payload)
+		}
+	}}
+	stream, err := newLogClient(t, edge).OpenLogStream(t.Context(), testTunnel, testConnector, "warn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream.Close()
+	if first, second := <-got, <-got; first != `1 {"type":"stop_streaming"}` || !strings.HasPrefix(second, "8 ") {
+		t.Errorf("frames = %q, %q, want stop_streaming and then the close frame", first, second)
 	}
 }

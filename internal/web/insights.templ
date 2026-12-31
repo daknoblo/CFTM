@@ -47,6 +47,9 @@ templ InsightsPageView(l Layout, p InsightsPage) {
 							if t.Covered {
 								<span>{ FormatCount(t.Errors) } log messages in 24 hours</span>
 								<span>{ FormatShare(t.Percent) } of the time recorded</span>
+								if t.Silent > 0 {
+									<span>{ FormatShare(t.Silent) } silent, unconfirmed</span>
+								}
 							} else {
 								<span>Logs not recorded</span>
 							}
@@ -352,6 +355,12 @@ templ logRecording(r LogRecording) {
 				{ FormatShare(r.Percent) } of the last 24 hours recorded. Empty and pale segments were not or only
 				partly recorded: whatever happened there is missing below.
 			</p>
+			if r.Silent > 0 {
+				<p class="mt-1 text-xs text-slate-400">
+					Another { FormatShare(r.Silent) }: the log was open, but silent, and cloudflared did not confirm that it
+					was still there. Probably nothing was logged, but messages may have been missed.
+				</p>
+			}
 			if len(r.Gaps) > 0 {
 				<details class="mt-1 text-xs text-slate-500">
 					<summary class="cursor-pointer">Why parts are missing</summary>

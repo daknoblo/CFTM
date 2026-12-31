@@ -81,6 +81,7 @@ type Client struct {
 
 	logStreaming, logStreamingOnly bool
 	managementURL                  string
+	streamPing                     time.Duration
 	streamTransport                http.RoundTripper
 
 	mu          sync.RWMutex
@@ -147,6 +148,11 @@ func WithManagementURL(u string) Option {
 	return func(c *Client) { c.managementURL = u }
 }
 
+// WithStreamPing sets the interval between pings on a log stream, used by tests.
+func WithStreamPing(d time.Duration) Option {
+	return func(c *Client) { c.streamPing = d }
+}
+
 // New returns a Client for the given account.
 func New(accountID, token string, opts ...Option) *Client {
 	c := &Client{
@@ -158,6 +164,7 @@ func New(accountID, token string, opts ...Option) *Client {
 		backoffBase:   500 * time.Millisecond,
 		budgetReserve: defaultBudgetReserve,
 		managementURL: defaultManagementURL,
+		streamPing:    wsPingInterval,
 	}
 	for _, opt := range opts {
 		opt(c)
