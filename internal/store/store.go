@@ -88,14 +88,20 @@ func (s *Store) migrate() error {
 		if err != nil {
 			return fmt.Errorf("store: read migration %s: %w", name, err)
 		}
-		if _, err := s.db.Exec(string(body)); err != nil {
-			return fmt.Errorf("store: apply migration %s: %w", name, err)
-		}
-		if _, err := s.db.Exec(
-			`INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)`,
-			name, time.Now().Unix(),
-		); err != nil {
-			return fmt.Errorf("store: record migration %s: %w", name, err)
+		// Together, because not every migration can be repeated.
+		if err := s.withTx(context.Background(), func(tx *sql.Tx) error {
+			if _, err := tx.Exec(string(body)); err != nil {
+				return fmt.Errorf("store: apply migration %s: %w", name, err)
+			}
+			if _, err := tx.Exec(
+				`INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)`,
+				name, time.Now().Unix(),
+			); err != nil {
+				return fmt.Errorf("store: record migration %s: %w", name, err)
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 	return nil

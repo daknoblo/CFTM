@@ -191,7 +191,7 @@ func (s *LogStream) Next() ([]LogLine, error) {
 			// The reason text is not repeated: it is written by the remote side.
 			streamErr.CloseCode = closed.Code
 			streamErr.FromConnector = closed.Reason == streamClosedReason || closed.Code == streamSessionLimit ||
-				s.asked.Load() && closed.Code == streamUnknownMessage
+				s.asked.Load() && closed.Code == streamUnknownMessage && strings.Contains(closed.Reason, endRequest)
 			streamErr.Err = fmt.Errorf("closed by the other side with code %d", closed.Code)
 		}
 		return nil, streamErr

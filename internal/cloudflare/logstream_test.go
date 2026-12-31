@@ -199,6 +199,30 @@ func TestLogStreamOutlastsSilence(t *testing.T) {
 	}
 }
 
+// Any proxy on the way may close with the same code. Only cloudflared repeats what
+// it was sent.
+func TestLogStreamNeedsTheAnswerOfTheConnector(t *testing.T) {
+	edge := &fakeedge.Edge{Serve: func(s *fakeedge.Session) {
+		for {
+			if op, _, err := s.Read(); err != nil || op == 0x1 {
+				s.Close(1003, "unsupported data")
+				return
+			}
+		}
+	}}
+	stream, err := newLogClient(t, edge).OpenLogStream(t.Context(), testTunnel, testConnector, "warn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	_ = stream.AskToEnd()
+	_, err = stream.Next()
+	var streamErr *StreamError
+	if !errors.As(err, &streamErr) || streamErr.CloseCode != 1003 || streamErr.FromConnector {
+		t.Errorf("Next() error = %+v, want an end that cloudflared did not announce", err)
+	}
+}
+
 // Nobody promises that pings are answered, so that alone proves nothing.
 func TestLogStreamOutlastsUnansweredPings(t *testing.T) {
 	edge := &fakeedge.Edge{NoPong: true, Serve: func(s *fakeedge.Session) { s.Wait() }}

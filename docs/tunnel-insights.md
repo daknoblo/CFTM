@@ -84,7 +84,8 @@ What that means in practice:
   session, a short one may be missed.
 - **The ratio of session and pause is a hard limit** per connector. Everything
   counts: failed attempts, sessions that break off, and the time `cloudflared` may
-  stay busy after a connection was lost. Every minute of that is followed by three
+  stay busy after a session whose end it did not confirm. CFTM assumes two minutes
+  for that. It cannot measure it, and `cloudflared` itself sets no limit. Every minute of that is followed by three
   minutes of rest with the defaults, also across restarts of CFTM.
 - `CFTM_LOGS_PAUSE=0` records without a pause, at the price of that core per
   connector. `CFTM_LOGS_TUNNELS` limits recording to the tunnels that matter.
@@ -107,7 +108,8 @@ What that means in practice:
   reliably stops the loop.
 - Recording costs one API request per session and connector and never more than
   20 per five minutes. Failures are retried after 30 seconds, then less and less
-  often up to 15 minutes.
+  often up to 15 minutes, but never before the rest described above is over: about
+  8 minutes after a session that was lost right at the start.
 
 The connectors of a tunnel are recorded in the same minutes, and tunnels take
 turns. With more than ten connectors some have to wait, which counts as a gap.

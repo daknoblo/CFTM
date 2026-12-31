@@ -63,6 +63,9 @@ type Edge struct {
 	Unreachable bool
 	// NoPong leaves pings unanswered.
 	NoPong bool
+	// Lingers is how long cloudflared stays busy after a session that ended
+	// without the request to stop.
+	Lingers time.Duration
 
 	mu       sync.Mutex
 	tokens   int
@@ -153,7 +156,7 @@ func (e *Edge) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	s.Start = string(start)
 	s.began = time.Now()
-	defer s.idle()
+	defer s.idle(e.Lingers)
 	if e.Serve != nil {
 		e.Serve(s)
 	}
@@ -211,7 +214,7 @@ func (s *Session) Wait() {
 			var message struct{ Type string }
 			_ = json.Unmarshal(payload, &message)
 			if message.Type == "stop_streaming" {
-				s.idle()
+				s.idle(0)
 				continue
 			}
 			s.Close(1003, "invalid client message type was provided: "+message.Type)
@@ -221,11 +224,11 @@ func (s *Session) Wait() {
 }
 
 // idle marks the end of the busy loop.
-func (s *Session) idle() {
+func (s *Session) idle(lingers time.Duration) {
 	s.edge.mu.Lock()
 	defer s.edge.mu.Unlock()
 	if !s.began.IsZero() {
-		s.edge.busy += time.Since(s.began)
+		s.edge.busy += time.Since(s.began) + lingers
 		s.began = time.Time{}
 	}
 }

@@ -253,22 +253,22 @@ func TestRecorderSitsThroughSilence(t *testing.T) {
 
 // However sessions end, cloudflared must not be busy for more than its share.
 func TestRecorderNeverExceedsTheLoadLimit(t *testing.T) {
-	const session, pause = 100 * time.Millisecond, 300 * time.Millisecond
+	const session, pause, lingers = 100 * time.Millisecond, 300 * time.Millisecond, 100 * time.Millisecond
 	for name, edge := range map[string]*fakeedge.Edge{
-		"every session breaks off at once":  {Serve: func(*fakeedge.Session) {}},
-		"every session breaks off later":    {Serve: func(*fakeedge.Session) { time.Sleep(30 * time.Millisecond) }},
+		"every session breaks off at once":  {Lingers: lingers, Serve: func(*fakeedge.Session) {}},
+		"every session breaks off later":    {Lingers: lingers, Serve: func(*fakeedge.Session) { time.Sleep(30 * time.Millisecond) }},
 		"every session lasts as planned":    {Serve: func(s *fakeedge.Session) { s.Wait() }},
-		"cloudflared never answers the end": {Unreachable: true, Serve: func(s *fakeedge.Session) { s.Wait() }},
+		"cloudflared never answers the end": {Lingers: lingers, Unreachable: true, Serve: func(s *fakeedge.Session) { s.Wait() }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t, edge, Config{Session: session, Pause: pause})
-			f.rec.timing.stable, f.rec.timing.answer = 0, 50*time.Millisecond
+			f.rec.timing.stable, f.rec.timing.answer, f.rec.timing.lost = 0, 50*time.Millisecond, lingers
 			began := time.Now()
 			stop := f.start(t)
 			time.Sleep(2500 * time.Millisecond)
 			stop()
 			// The pause for the last session is still to come.
-			limit := time.Since(began)/4 + session + f.rec.timing.answer
+			limit := time.Since(began)/4 + session + f.rec.timing.answer + lingers
 			if busy := edge.Busy(); edge.Sessions() < 2 || busy > limit {
 				t.Errorf("busy for %s in %d sessions, want at most %s", busy, edge.Sessions(), limit)
 			}
@@ -288,6 +288,9 @@ func TestRecorderRestsAcrossRestarts(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if got := edge.TokenRequests(); got != 0 {
 		t.Errorf("token requests = %d, want none before the pause is over", got)
+	}
+	if got := f.sessions(t); len(got) != 1 || got[0].EndReason != reasonPlanned {
+		t.Errorf("sessions = %+v, want the pause as the reason nothing is recorded", got)
 	}
 }
 

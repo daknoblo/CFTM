@@ -111,8 +111,10 @@ type timing struct {
 	// answer is how long cloudflared has to confirm the end of a session, and
 	// hurry the same while CFTM is being stopped.
 	answer, hurry time.Duration
-	// lost and unanswered are how long cloudflared is assumed to stay busy after
-	// a session that broke off, or that ended without a confirmation.
+	// lost is how long cloudflared is assumed to stay busy after a session whose
+	// end it did not confirm. Nothing in cloudflared limits that time; it ends when
+	// Cloudflare's edge drops the request. unanswered is the same for a session
+	// that may never have started.
 	lost, unanswered time.Duration
 }
 
@@ -292,15 +294,18 @@ func (r *Recorder) targets(ctx context.Context) (map[target]bool, error) {
 // work runs session after session for one connector.
 func (r *Recorder) work(ctx context.Context, t target) {
 	failures := 0
-	// From here on the connector is known to run, even if no slot is free for it.
-	r.mark(ctx, t, time.Now(), reasonStarting)
-
 	// A restart does not reset what cloudflared has already been burdened with.
 	rest, err := r.store.LogRest(ctx, t.connectorID)
 	if err != nil {
 		r.log.Warn("reading the pause of a connector failed", "tunnel", t.tunnelID, "err", err)
 	}
-	if wait := time.Until(rest); wait > 0 {
+	// From here on the connector is known to run, even if no slot is free for it.
+	wait, reason := time.Until(rest), reasonStarting
+	if wait > 0 {
+		reason = reasonPlanned
+	}
+	r.mark(ctx, t, time.Now(), reason)
+	if wait > 0 {
 		wait = time.Until(r.start(t.tunnelID, rest))
 		r.setStatus(t, StatePaused, reasonPlanned, time.Now().Add(wait))
 		if !sleep(ctx, wait) {
@@ -316,7 +321,7 @@ func (r *Recorder) work(ctx context.Context, t target) {
 		}
 		began := time.Now()
 		// Booked in full before anything is sent, in case CFTM dies meanwhile.
-		r.rest(ctx, t, r.restAfter(began, began.Add(r.cfg.Session+r.timing.lost)))
+		r.rest(ctx, t, r.restAfter(began, began.Add(r.cfg.Session+r.timing.answer+r.timing.lost)))
 		out := r.session(ctx, t)
 		ended := time.Now()
 		<-r.slots
@@ -500,7 +505,7 @@ func (r *Recorder) session(ctx context.Context, t target) outcome {
 	now := time.Now()
 	record := store.LogSession{TunnelID: t.tunnelID, ConnectorID: t.connectorID, StartedAt: now, EndedAt: now, ConfirmedAt: now}
 	if record.ID, err = r.store.StartLogSession(saveCtx, record); err != nil {
-		return outcome{reason: reasonFailed, err: err, lingers: r.timing.unanswered}
+		return outcome{reason: reasonFailed, err: err, lingers: r.timing.lost}
 	}
 	length := r.length(t.tunnelID, now)
 	r.setStatus(t, StateRecording, "", now.Add(length))
@@ -561,7 +566,8 @@ func (r *Recorder) session(ctx context.Context, t target) outcome {
 		confirmed = fromConnector(answer)
 		r.log.Debug("tunnel log closed", "tunnel", t.tunnelID, "connector", t.connectorID, "confirmed", confirmed, "answer", answer)
 		if !confirmed {
-			lingers = r.timing.unanswered
+			// The request to stop may have been lost with the connection.
+			lingers = r.timing.lost
 		}
 		return confirmed, lingers
 	}
