@@ -57,6 +57,8 @@ func EventLabel(kind string) string {
 		return "origin"
 	case store.EventPollFailed:
 		return "poll failed"
+	case store.EventMonitoring:
+		return "monitoring"
 	default:
 		return kind
 	}

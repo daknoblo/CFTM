@@ -1,0 +1,136 @@
+package web
+
+import "fmt"
+
+// probeCell shows the latest result, or why there is none.
+templ probeCell(rule Ingress) {
+	if !rule.Monitoring.Active() {
+		<span class="badge badge-muted">{ MonitoringLabel(rule.Monitoring.State) }</span>
+	} else if !rule.Probeable {
+		<span class="badge badge-muted">{ rule.Kind }</span>
+	} else {
+		<span class={ ProbeBadgeClass(rule.Probe.Class) }>{ probeLabel(rule.Probe) }</span>
+		if rule.Probe.Known && rule.Probe.LatencyMS > 0 {
+			<span class="mono ml-1">{ fmt.Sprintf("%dms", rule.Probe.LatencyMS) }</span>
+		}
+	}
+}
+
+// monitoringControl switches a hostname off and on. tunnelID is empty on pages
+// that do not belong to one tunnel.
+templ monitoringControl(rule Ingress, tunnelID string) {
+	if !rule.Monitoring.Active() {
+		<div class="mb-2 mt-1 text-xs text-slate-400">
+			<div>
+				<span class="badge badge-muted">{ MonitoringLabel(rule.Monitoring.State) }</span>
+				since{ " " }
+				@timestamp(FormatTime(rule.Monitoring.Since), "—")
+			</div>
+			if !rule.Monitoring.ResumeAt.IsZero() {
+				<div>
+					until{ " " }
+					@timestamp(FormatTime(rule.Monitoring.ResumeAt), "—")
+				</div>
+			}
+			if rule.Monitoring.Note != "" {
+				<div class="max-w-xs break-words text-slate-300">{ rule.Monitoring.Note }</div>
+			}
+			<div class="text-slate-500">Still published by the tunnel.</div>
+		</div>
+		@monitoringButton(rule.Hostname, tunnelID, "Switch on")
+	}
+	<details class="mt-1 text-xs text-slate-400">
+		<summary class="cursor-pointer" aria-label={ "Monitoring of " + rule.Hostname }>
+			if rule.Monitoring.Active() {
+				Switch off
+			} else {
+				Change
+			}
+		</summary>
+		<form method="post" action="/hostnames/monitoring" class="mt-2 w-52 space-y-2 sm:w-64">
+			<input type="hidden" name="hostname" value={ rule.Hostname }/>
+			<input type="hidden" name="tunnel" value={ tunnelID }/>
+			if rule.Probeable {
+				<label class="flex items-start gap-2">
+					<input type="radio" name="state" value="checks_off" checked?={ rule.Monitoring.State != "disabled" }/>
+					<span><strong class="text-slate-200">Checks off</strong>: no more requests from CFTM, all else goes on.</span>
+				</label>
+			}
+			<label class="flex items-start gap-2">
+				<input type="radio" name="state" value="disabled" checked?={ rule.Monitoring.State == "disabled" || !rule.Probeable }/>
+				<span><strong class="text-slate-200">Service disabled</strong>: it is off on purpose. No checks, findings, notifications or recommendations. Only missing protection stays listed.</span>
+			</label>
+			<label class="block">
+				Note (optional)
+				<input type="text" name="note" maxlength="200" value={ rule.Monitoring.Note } class="input mt-1 w-full text-sm"/>
+			</label>
+			<label class="block">
+				Switch back on, on this day (optional)
+				<input type="date" name="resume" value={ dateValue(rule.Monitoring.ResumeAt) } class="input mt-1 w-full text-sm [color-scheme:dark]"/>
+			</label>
+			<p class="text-slate-500">
+				Only CFTM changes. The hostname stays published at Cloudflare, with all its paths, and is
+				reachable as soon as something answers there.
+			</p>
+			<button type="submit" class="btn-ghost">Save</button>
+		</form>
+	</details>
+}
+
+templ monitoringButton(hostname string, tunnelID string, label string) {
+	<form method="post" action="/hostnames/monitoring">
+		<input type="hidden" name="hostname" value={ hostname }/>
+		<input type="hidden" name="tunnel" value={ tunnelID }/>
+		<input type="hidden" name="state" value="active"/>
+		<button type="submit" class="btn-ghost">{ label }</button>
+	</form>
+}
+
+templ missingHostnames(missing []MissingHostname) {
+	if len(missing) > 0 {
+		<div class="card mt-6">
+			<h2 class="mb-3 text-sm font-semibold uppercase tracking-wide text-slate-400">Settings without a hostname</h2>
+			<p class="mb-3 text-xs text-slate-500">
+				No tunnel publishes these hostnames at the moment. Their setting is kept for a while in case they come back.
+			</p>
+			<ul class="space-y-2 text-sm">
+				for _, m := range missing {
+					<li class="flex flex-wrap items-center gap-2">
+						<span class="min-w-0 break-all text-slate-200">{ m.Hostname }</span>
+						<span class="badge badge-muted">{ MonitoringLabel(m.State) }</span>
+						<span class="text-xs text-slate-500">
+							kept until{ " " }
+							@timestamp(FormatTime(m.ForgottenAt), "—")
+						</span>
+						@monitoringButton(m.Hostname, "", "Forget now")
+					</li>
+				}
+			</ul>
+		</div>
+	}
+}
+
+// dormantFindings are shown without a severity: nothing has to happen now, but
+// they apply again the moment something answers on that hostname.
+templ dormantFindings(findings []Finding) {
+	if len(findings) > 0 {
+		<h3 class="mb-2 mt-6 text-xs font-semibold uppercase tracking-wide text-slate-500">
+			On disabled hostnames ({ fmt.Sprintf("%d", len(findings)) })
+		</h3>
+		<p class="mb-2 text-xs text-slate-500">
+			Not counted, but not gone: the hostname is still published, so this applies again as soon as anything
+			answers there.
+		</p>
+		<ul class="space-y-2">
+			for _, f := range findings {
+				<li class="flex flex-wrap items-start gap-x-3 gap-y-1 text-sm text-slate-400">
+					<span class="badge badge-muted">disabled</span>
+					<span class="min-w-0 flex-1 basis-60 break-words">
+						@hostnameLink(f.Hostname, "mono mr-1")
+						{ f.Message }
+					</span>
+				</li>
+			}
+		</ul>
+	}
+}

@@ -46,6 +46,7 @@ var demoLogs = map[string][]demoLine{
 	tunnelHome: {
 		{214, 71, request(0, "http://127.0.0.1:8096", originDown+"dial tcp 127.0.0.1:8096: connect: connection refused")},
 		{37, 71, request(1, "http://127.0.0.1:2342", "Incoming request ended abruptly: context canceled")},
+		{3, 71, request(4, "http://127.0.0.1:9925", originDown+"dial tcp 127.0.0.1:9925: connect: connection refused")},
 		{4, 40, request(2, "http://127.0.0.1:8083", originDown+"EOF")},
 		{2, 28, cloudflare.LogLine{Level: "error", Event: "cloudflared", Message: "Serve tunnel error", IngressRule: -1,
 			Error: "failed to accept QUIC stream: timeout: no recent network activity"}},

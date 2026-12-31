@@ -460,6 +460,9 @@ templ logMessage(tunnelID string, p LogPattern) {
 			<div class="space-y-1 pb-3 pl-[1.125rem] text-xs text-slate-400">
 				<p class="mono break-words text-slate-200">{ p.Text }</p>
 				<p>{ p.Explanation }</p>
+				if p.Disabled {
+					<p>The service is disabled, so this is neither assessed nor sent to the model.</p>
+				}
 				<p>
 					{ FormatCount(p.Count) }× in total · first{ " " }
 					@shortTime(FormatTime(p.FirstSeen), "—")
@@ -569,6 +572,9 @@ templ runFacts(run InsightRun) {
 		{ " " }with { plural(run.Lines, "log message") } of { plural(run.Patterns, "kind") }.
 		if run.Muted > 0 {
 			{ fmt.Sprintf("%d muted.", run.Muted) }
+		}
+		if run.Disabled > 0 {
+			{ fmt.Sprintf("%d hidden, because the service was disabled since.", run.Disabled) }
 		}
 		if run.Discarded > 0 {
 			{ plural(run.Discarded, "statement") } dropped, because the data does not support it.

@@ -329,6 +329,8 @@ func configuration(tunnelID string) map[string]any {
 				rule("photos.example.com", "http://127.0.0.1:2342", nil),
 				rule("books.example.com", "http://127.0.0.1:8083", nil),
 				rule("home.example.com", "http://127.0.0.1:8123", nil),
+				// Switched off on purpose, but still in the configuration.
+				rule("recipes.example.com", "http://127.0.0.1:9925", nil),
 				catchAll,
 			}},
 		}

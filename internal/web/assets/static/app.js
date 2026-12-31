@@ -9,12 +9,14 @@
     if (!input || rows.length === 0) {
       return;
     }
-    input.addEventListener("input", function () {
+    var state = root.querySelector("[data-filter-state]");
+    function apply() {
       var needle = input.value.trim().toLowerCase();
       var visible = 0;
       rows.forEach(function (row) {
         var haystack = (row.getAttribute("data-filter-row") || "").toLowerCase();
-        var match = needle === "" || haystack.indexOf(needle) !== -1;
+        var match = (needle === "" || haystack.indexOf(needle) !== -1) &&
+          (!state || state.value === "" || row.getAttribute("data-monitoring") === state.value);
         row.hidden = !match;
         if (match) {
           visible++;
@@ -24,7 +26,13 @@
       if (counter) {
         counter.textContent = String(visible);
       }
-    });
+    }
+    input.addEventListener("input", apply);
+    if (state) {
+      state.addEventListener("change", apply);
+      // Browsers restore the choice after going back.
+      apply();
+    }
   }
 
   function shortTime(time) {

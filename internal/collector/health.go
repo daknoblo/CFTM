@@ -63,6 +63,13 @@ const (
 	FindingNoCloudflareAlert = "no_cloudflare_alert"
 )
 
+// ConcernsExposure reports findings about how a hostname is protected. They stay
+// true while the service behind it is off: the hostname is still published, and
+// whatever listens on that port next is reachable the same way.
+func ConcernsExposure(code string) bool {
+	return code == FindingAccessUnprotected || code == FindingAccessBypass || code == FindingNoTLSVerify
+}
+
 // Finding is one derived health observation about a tunnel.
 type Finding struct {
 	Code     string   `json:"code"`

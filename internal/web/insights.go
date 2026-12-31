@@ -153,6 +153,8 @@ type LogPattern struct {
 	Code    string `json:"-"`
 	Subject string `json:"-"`
 	Muted   bool   `json:"muted"`
+	// Disabled marks messages about a service that is off on purpose.
+	Disabled bool `json:"disabled"`
 	// Trend counts per hour, oldest first.
 	Trend []TrendHour `json:"-"`
 }
@@ -173,6 +175,7 @@ type InsightRun struct {
 	Assessment      string           `json:"assessment,omitempty"`
 	Recommendations []Recommendation `json:"recommendations"`
 	Muted           int              `json:"muted"`
+	Disabled        int              `json:"disabled"`
 	Discarded       int              `json:"discarded"`
 	Lines           int              `json:"logLines"`
 	Patterns        int              `json:"logPatterns"`
@@ -288,6 +291,9 @@ func SegmentClass(s LogSegment) string {
 
 // meaningLabel says what a message means for visitors.
 func meaningLabel(p LogPattern) string {
+	if p.Disabled {
+		return "service disabled"
+	}
 	if p.Muted {
 		return "muted"
 	}
@@ -304,7 +310,7 @@ func meaningLabel(p LogPattern) string {
 
 // quiet reports whether a message needs no attention.
 func (p LogPattern) quiet() bool {
-	return p.Muted || p.Recent == 0 || p.Meaning == "harmless"
+	return p.Disabled || p.Muted || p.Recent == 0 || p.Meaning == "harmless"
 }
 
 func meaningClass(p LogPattern) string {
@@ -477,6 +483,8 @@ func splitPatterns(patterns []LogPattern) (first, rest []LogPattern) {
 // meaningRank orders messages by what they mean, worst first.
 func meaningRank(p LogPattern) int {
 	switch {
+	case p.Disabled:
+		return 6
 	case p.Recent == 0:
 		return 5
 	case p.Muted:

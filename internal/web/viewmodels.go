@@ -77,6 +77,26 @@ type Ingress struct {
 	NoTLSVerify bool        `json:"noTlsVerify"`
 	Access      AccessState `json:"access"`
 	Probe       Probe       `json:"probe"`
+	Monitoring  Monitoring  `json:"monitoring"`
+}
+
+// Monitoring says whether a hostname is being watched.
+type Monitoring struct {
+	// State is one of "active", "checks_off" or "disabled".
+	State    string    `json:"state"`
+	Note     string    `json:"note,omitempty"`
+	Since    time.Time `json:"since,omitzero"`
+	ResumeAt time.Time `json:"resumeAt,omitzero"`
+}
+
+// Active reports whether nothing was switched off.
+func (m Monitoring) Active() bool { return m.State == "active" || m.State == "" }
+
+// MissingHostname is a kept setting without a hostname to apply to.
+type MissingHostname struct {
+	Hostname    string
+	State       string
+	ForgottenAt time.Time
 }
 
 // AccessState summarizes the Access protection of a hostname.
@@ -109,20 +129,23 @@ type Probes struct {
 
 // TunnelCard is the dashboard summary of one tunnel.
 type TunnelCard struct {
-	ID           string      `json:"id"`
-	Name         string      `json:"name"`
-	Status       string      `json:"status"`
-	Severity     string      `json:"severity,omitempty"`
-	Connectors   int         `json:"connectors"`
-	Connections  int         `json:"connections"`
-	Colos        []string    `json:"colos"`
-	Versions     []string    `json:"versions"`
-	IngressCount int         `json:"ingressCount"`
-	Probes       Probes      `json:"probes"`
-	Findings     []Finding   `json:"findings"`
-	Uptime24h    Uptime      `json:"uptime24h"`
-	Heartbeats   []Heartbeat `json:"-"`
-	LastSeen     time.Time   `json:"lastSeen"`
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Status       string   `json:"status"`
+	Severity     string   `json:"severity,omitempty"`
+	Connectors   int      `json:"connectors"`
+	Connections  int      `json:"connections"`
+	Colos        []string `json:"colos"`
+	Versions     []string `json:"versions"`
+	IngressCount int      `json:"ingressCount"`
+	// Disabled counts the hostnames whose service is off on purpose. They are not
+	// part of IngressCount.
+	Disabled   int         `json:"disabled"`
+	Probes     Probes      `json:"probes"`
+	Findings   []Finding   `json:"findings"`
+	Uptime24h  Uptime      `json:"uptime24h"`
+	Heartbeats []Heartbeat `json:"-"`
+	LastSeen   time.Time   `json:"lastSeen"`
 	// ConnectedFor is how long the current connections have been up, as reported
 	// by Cloudflare. Unlike Uptime24h it needs no history of our own, so it says
 	// something useful from the very first poll.
@@ -133,7 +156,9 @@ type TunnelCard struct {
 type TunnelDetail struct {
 	Card TunnelCard `json:"card"`
 	// Ignored are the findings muted for this tunnel, offered back for undo.
-	Ignored     []Finding    `json:"ignored"`
+	Ignored []Finding `json:"ignored"`
+	// Dormant are findings about the protection of disabled hostnames.
+	Dormant     []Finding    `json:"dormant"`
 	TunType     string       `json:"tunType"`
 	ConfigSrc   string       `json:"configSrc"`
 	Remote      bool         `json:"remoteConfig"`
@@ -229,15 +254,19 @@ type Totals struct {
 	Connectors  int `json:"connectors"`
 	Connections int `json:"connections"`
 	Hostnames   int `json:"hostnames"`
+	Disabled    int `json:"disabled"`
 	Findings    int `json:"findings"`
 	Unprotected int `json:"unprotected"`
 }
 
 // IngressPage is the model of the ingress inventory page.
 type IngressPage struct {
-	Rules        []Ingress
-	ProbeEnabled bool
-	ProbeToken   bool
+	Rules []Ingress
+	// ChecksOff and Disabled count the rules in these states.
+	ChecksOff, Disabled int
+	Missing             []MissingHostname
+	ProbeEnabled        bool
+	ProbeToken          bool
 }
 
 // AuditPage is the model of the Access audit page.
@@ -252,6 +281,9 @@ type AuditPage struct {
 	// IntentionallyPublic are the declared exceptions, monitored like any other
 	// hostname but not counted as a gap.
 	IntentionallyPublic []Ingress
+	// DisabledUnprotected are published without Access as well, but their service
+	// is off on purpose.
+	DisabledUnprotected []Ingress
 	Findings            []Finding
 	// Logins summarizes the Access authentication log, when it is collected.
 	Logins        []AccessLogin

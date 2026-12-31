@@ -507,18 +507,20 @@ func (s *Store) AddEvents(ctx context.Context, events []Event) error {
 	if len(events) == 0 {
 		return nil
 	}
-	return s.withTx(ctx, func(tx *sql.Tx) error {
-		for _, e := range events {
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO events (ts, kind, tunnel_id, hostname, from_state, to_state, message)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				toUnix(e.Timestamp), e.Kind, e.TunnelID, e.Hostname, e.FromState, e.ToState, e.Message,
-			); err != nil {
-				return fmt.Errorf("store: insert event: %w", err)
-			}
+	return s.withTx(ctx, func(tx *sql.Tx) error { return insertEvents(ctx, tx, events) })
+}
+
+func insertEvents(ctx context.Context, tx *sql.Tx, events []Event) error {
+	for _, e := range events {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO events (ts, kind, tunnel_id, hostname, from_state, to_state, message)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			toUnix(e.Timestamp), e.Kind, e.TunnelID, e.Hostname, e.FromState, e.ToState, e.Message,
+		); err != nil {
+			return fmt.Errorf("store: insert event: %w", err)
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // Events returns the most recent log entries, newest first.
@@ -634,6 +636,7 @@ func (s *Store) Prune(ctx context.Context, cutoff time.Time) error {
 			`DELETE FROM events WHERE ts < ?`,
 			`DELETE FROM poll_runs WHERE started_at < ?`,
 			`DELETE FROM insight_runs WHERE created_at < ?`,
+			`DELETE FROM hostname_monitoring WHERE ended_at > 0 AND ended_at < ?`,
 		} {
 			if _, err := tx.ExecContext(ctx, stmt, toUnix(cutoff)); err != nil {
 				return fmt.Errorf("store: prune: %w", err)

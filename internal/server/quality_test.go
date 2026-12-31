@@ -208,7 +208,7 @@ func TestQualityUnavailableStatesAndErrors(t *testing.T) {
 	q, err := srv.tunnelQuality(t.Context(), "t1", "", []store.IngressRule{
 		{Hostname: "*.example.com", Service: "http://localhost"},
 		{Hostname: "ssh.example.com", Service: "ssh://localhost"},
-	}, time.Now())
+	}, nil, time.Now())
 	if err != nil || len(q.Hostnames) != 0 {
 		t.Errorf("got hosts=%v err=%v, want no probeable hosts and no error", q.Hostnames, err)
 	}

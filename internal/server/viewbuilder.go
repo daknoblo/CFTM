@@ -41,6 +41,8 @@ type snapshot struct {
 	auditAvailable bool
 	alertCoverage  collector.AlertCoverage
 
+	// monitoring says which hostnames were switched off, and when.
+	monitoring store.Monitoring
 	// ignored are the findings the operator muted in the UI.
 	ignored map[store.FindingRef]bool
 	// expectedPublic merges the configured exceptions with the hostnames whose
@@ -95,6 +97,9 @@ func (s *Server) loadSnapshot(ctx context.Context) (snapshot, error) {
 	if snap.probes, err = s.store.LatestProbeResults(ctx); err != nil {
 		return snap, fmt.Errorf("load probe results: %w", err)
 	}
+	if snap.monitoring, err = s.store.Monitoring(ctx); err != nil {
+		return snap, fmt.Errorf("load monitoring states: %w", err)
+	}
 	if snap.ignored, err = s.store.IgnoredFindingSet(ctx); err != nil {
 		return snap, fmt.Errorf("load ignored findings: %w", err)
 	}
@@ -145,9 +150,29 @@ func (s *Server) findingsFor(ctx context.Context, snap snapshot, t store.Tunnel)
 	})
 }
 
+func (snap snapshot) disabled(hostname string) bool {
+	return hostname != "" && snap.monitoring.Disabled(hostname, snap.now)
+}
+
+// openFindings returns the findings that ask for something to be done, and apart
+// from them those about the protection of disabled hostnames. The latter count
+// nowhere, but they are shown: switching a service off does not unpublish it.
+func (s *Server) openFindings(ctx context.Context, snap snapshot, t store.Tunnel) (open, dormant []collector.Finding) {
+	for _, f := range visibleFindings(s.findingsFor(ctx, snap, t), t.ID, snap.ignored) {
+		switch {
+		case !snap.disabled(f.Hostname):
+			open = append(open, f)
+		case collector.ConcernsExposure(f.Code):
+			f.Severity = collector.SeverityInfo
+			dormant = append(dormant, f)
+		}
+	}
+	return open, dormant
+}
+
 // buildCard renders one tunnel with the muted findings left out.
 func (s *Server) buildCard(ctx context.Context, snap snapshot, t store.Tunnel) web.TunnelCard {
-	visible := visibleFindings(s.findingsFor(ctx, snap, t), t.ID, snap.ignored)
+	visible, _ := s.openFindings(ctx, snap, t)
 
 	uptime, err := s.store.UptimeFor(ctx, t.ID, 24*time.Hour, snap.now)
 	if err != nil {
@@ -163,7 +188,8 @@ func (s *Server) buildCard(ctx context.Context, snap snapshot, t store.Tunnel) w
 		Connections:  len(snap.connections[t.ID]),
 		Colos:        colosOf(snap.connections[t.ID]),
 		Versions:     versionsOf(snap.connectors[t.ID]),
-		IngressCount: countHostnames(snap.ingress[t.ID]),
+		IngressCount: countHostnames(snap, snap.ingress[t.ID], false),
+		Disabled:     countHostnames(snap, snap.ingress[t.ID], true),
 		Probes:       probeSummary(snap, snap.ingress[t.ID]),
 		Findings:     toWebFindings(visible),
 		Uptime24h:    toWebUptime("24 hours", 24*time.Hour, uptime),
@@ -173,8 +199,8 @@ func (s *Server) buildCard(ctx context.Context, snap snapshot, t store.Tunnel) w
 	}
 }
 
-// probeSummary counts the latest probe outcome across a tunnel's probeable
-// hostnames. Ones that were never checked count towards Total but not Checked,
+// probeSummary counts the latest probe outcome across the hostnames of a tunnel
+// that are being checked. Ones that were never checked count towards Total but not Checked,
 // so a partly probed tunnel cannot look like a failing one.
 func probeSummary(snap snapshot, rules []store.IngressRule) web.Probes {
 	seen := map[string]bool{}
@@ -184,9 +210,12 @@ func probeSummary(snap snapshot, rules []store.IngressRule) web.Probes {
 			continue
 		}
 		seen[r.Hostname] = true
+		if snap.monitoring.State(r.Hostname, snap.now) != store.MonitoringActive {
+			continue
+		}
 		out.Total++
 
-		probe, ok := snap.probes[r.Hostname]
+		probe, ok := snap.latestProbe(r.Hostname)
 		if !ok {
 			continue
 		}
@@ -202,6 +231,13 @@ func probeSummary(snap snapshot, rules []store.IngressRule) web.Probes {
 
 // probeFailed is the rank from which on a check counts as failed.
 const probeFailed = 3
+
+// latestProbe returns the last result of a hostname if it describes the present.
+func (snap snapshot) latestProbe(hostname string) (store.ProbeResult, bool) {
+	probe, ok := snap.probes[hostname]
+	since, active := snap.monitoring.ValidSince(hostname, snap.now)
+	return probe, ok && active && !probe.CheckedAt.Before(since)
+}
 
 // probeClassRank orders probe classes so the most serious one wins.
 func probeClassRank(class string) int {
@@ -294,6 +330,7 @@ func (s *Server) Dashboard(ctx context.Context) (web.Dashboard, error) {
 		d.Totals.Connectors += card.Connectors
 		d.Totals.Connections += card.Connections
 		d.Totals.Hostnames += card.IngressCount
+		d.Totals.Disabled += card.Disabled
 		d.Totals.Findings += len(card.Findings)
 	}
 
@@ -312,7 +349,7 @@ func (s *Server) Dashboard(ctx context.Context) (web.Dashboard, error) {
 
 // unprotectedOnly is the genuine-gap half of unprotected.
 func (s *Server) unprotectedOnly(snap snapshot) []store.IngressRule {
-	unexpected, _ := s.unprotected(snap)
+	unexpected, _, _ := s.unprotected(snap)
 	return unexpected
 }
 
@@ -488,9 +525,12 @@ func (s *Server) tunnelDetail(ctx context.Context, id, hostname string) (web.Tun
 		})
 	}
 
+	_, dormant := s.openFindings(ctx, snap, tunnel)
+	detail.Dormant = toWebFindings(dormant)
+
 	names := tunnelNames(snap.tunnels)
 	detail.Ingress = s.toWebIngress(snap, snap.ingress[id], names)
-	detail.Quality, err = s.tunnelQuality(ctx, id, hostname, snap.ingress[id], snap.now)
+	detail.Quality, err = s.tunnelQuality(ctx, id, hostname, snap.ingress[id], snap.monitoring, snap.now)
 	if err != nil {
 		return web.TunnelDetail{}, false, err
 	}
@@ -540,6 +580,15 @@ func (s *Server) IngressPage(ctx context.Context) (web.IngressPage, error) {
 	for _, t := range snap.tunnels {
 		page.Rules = append(page.Rules, s.toWebIngress(snap, snap.ingress[t.ID], names)...)
 	}
+	for _, r := range page.Rules {
+		switch r.Monitoring.State {
+		case store.MonitoringChecksOff:
+			page.ChecksOff++
+		case store.MonitoringDisabled:
+			page.Disabled++
+		}
+	}
+	page.Missing = missingHostnames(snap)
 	return page, nil
 }
 
@@ -551,12 +600,13 @@ func (s *Server) AuditPage(ctx context.Context) (web.AuditPage, error) {
 	}
 
 	names := tunnelNames(snap.tunnels)
-	unexpected, expected := s.unprotected(snap)
+	unexpected, expected, dormant := s.unprotected(snap)
 	page := web.AuditPage{
 		AuditedAt:            s.collector.AccessAuditAt(ctx),
 		Available:            snap.auditAvailable,
 		Unprotected:          s.toWebIngress(snap, unexpected, names),
 		IntentionallyPublic:  s.toWebIngress(snap, expected, names),
+		DisabledUnprotected:  s.toWebIngress(snap, dormant, names),
 		ProbeTokenConfigured: s.cfg.ProbeToken,
 		LoginsEnabled:        s.cfg.AccessLoginsEnabled,
 		LoginsAt:             s.collector.AccessLoginsAt(ctx),
@@ -684,10 +734,11 @@ func (s *Server) Events(ctx context.Context, limit int) ([]web.Event, error) {
 }
 
 // unprotected splits the hostnames without an Access application into the ones
-// that are public on purpose and the ones that are a genuine gap.
-func (s *Server) unprotected(snap snapshot) (unexpected, expected []store.IngressRule) {
+// that are a genuine gap, the ones that are public on purpose and the ones whose
+// service is disabled.
+func (s *Server) unprotected(snap snapshot) (unexpected, expected, dormant []store.IngressRule) {
 	if !snap.auditAvailable {
-		return nil, nil
+		return nil, nil, nil
 	}
 	protected := map[string]bool{}
 	for _, app := range snap.apps {
@@ -709,12 +760,17 @@ func (s *Server) unprotected(snap snapshot) (unexpected, expected []store.Ingres
 				expected = append(expected, r)
 				continue
 			}
+			if snap.disabled(host) {
+				dormant = append(dormant, r)
+				continue
+			}
 			unexpected = append(unexpected, r)
 		}
 	}
 	sort.Slice(unexpected, func(i, j int) bool { return unexpected[i].Hostname < unexpected[j].Hostname })
 	sort.Slice(expected, func(i, j int) bool { return expected[i].Hostname < expected[j].Hostname })
-	return unexpected, expected
+	sort.Slice(dormant, func(i, j int) bool { return dormant[i].Hostname < dormant[j].Hostname })
+	return unexpected, expected, dormant
 }
 
 func (s *Server) toWebIngress(snap snapshot, rules []store.IngressRule, names map[string]string) []web.Ingress {
@@ -736,6 +792,12 @@ func (s *Server) toWebIngress(snap snapshot, rules []store.IngressRule, names ma
 			Kind:        serviceKind(r.Service),
 			Probeable:   r.Hostname != "" && isHTTPService(r.Service),
 			NoTLSVerify: strings.Contains(r.OriginRequest, `"noTLSVerify":true`),
+			Monitoring:  web.Monitoring{State: store.MonitoringActive},
+		}
+		if period, ok := snap.monitoring.Current(r.Hostname, snap.now); ok {
+			item.Monitoring = web.Monitoring{
+				State: period.State, Note: period.Note, Since: period.StartedAt, ResumeAt: period.ResumeAt,
+			}
 		}
 
 		if item.Probeable {
@@ -747,7 +809,7 @@ func (s *Server) toWebIngress(snap snapshot, rules []store.IngressRule, names ma
 				HasBypass: app.HasBypass,
 				HasToken:  app.HasToken,
 			}
-			if probe, ok := snap.probes[r.Hostname]; ok {
+			if probe, ok := snap.latestProbe(r.Hostname); ok {
 				item.Probe = web.Probe{
 					Known:      true,
 					Class:      probe.Class,
@@ -919,11 +981,36 @@ func versionsOf(connectors []store.Connector) []string {
 	return out
 }
 
-// countHostnames counts routable rules, ignoring the trailing catch-all.
-func countHostnames(rules []store.IngressRule) int {
+// missingHostnames lists the settings of hostnames no tunnel publishes any more.
+func missingHostnames(snap snapshot) []web.MissingHostname {
+	published := map[string]bool{}
+	for _, rules := range snap.ingress {
+		for host := range hostnameSet(rules) {
+			published[host] = true
+		}
+	}
+	var out []web.MissingHostname
+	for host := range snap.monitoring {
+		period, paused := snap.monitoring.Current(host, snap.now)
+		if !paused || published[host] {
+			continue
+		}
+		since := period.MissingSince
+		if since.IsZero() {
+			since = snap.now
+		}
+		out = append(out, web.MissingHostname{Hostname: host, State: period.State, ForgottenAt: since.Add(collector.MonitoringGrace)})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })
+	return out
+}
+
+// countHostnames counts either the disabled or the other routable rules, ignoring
+// the trailing catch-all.
+func countHostnames(snap snapshot, rules []store.IngressRule, disabled bool) int {
 	n := 0
 	for _, r := range rules {
-		if r.Hostname != "" {
+		if r.Hostname != "" && snap.disabled(r.Hostname) == disabled {
 			n++
 		}
 	}

@@ -3,6 +3,7 @@ package collector
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 
 // Prober checks published hostnames end to end.
 type Prober interface {
-	ProbeAll(ctx context.Context, targets []prober.Target) []store.ProbeResult
+	ProbeAll(ctx context.Context, targets []prober.Target, skip func(hostname string) bool) []store.ProbeResult
 	HasServiceToken() bool
 }
 
@@ -53,7 +54,13 @@ func (c *Collector) ProbeOnce(ctx context.Context, p Prober) error {
 		return err
 	}
 
-	targets := prober.Targets(rules, publicHostnames)
+	monitoring, err := c.store.Monitoring(ctx)
+	if err != nil {
+		return fmt.Errorf("read monitoring states: %w", err)
+	}
+	targets := slices.DeleteFunc(prober.Targets(rules, publicHostnames), func(t prober.Target) bool {
+		return monitoring.State(t.Hostname, time.Now()) != store.MonitoringActive
+	})
 	if len(targets) == 0 {
 		return nil
 	}
@@ -63,7 +70,19 @@ func (c *Collector) ProbeOnce(ctx context.Context, p Prober) error {
 		return fmt.Errorf("read previous probes: %w", err)
 	}
 
-	results := p.ProbeAll(ctx, targets)
+	results := p.ProbeAll(ctx, targets, func(hostname string) bool {
+		current, err := c.store.Monitoring(ctx)
+		return err == nil && current.State(hostname, time.Now()) != store.MonitoringActive
+	})
+	// A request that was already under way when its hostname was switched off
+	// must not leave a result behind.
+	if monitoring, err = c.store.Monitoring(ctx); err != nil {
+		return fmt.Errorf("read monitoring states: %w", err)
+	}
+	results = slices.DeleteFunc(results, func(r store.ProbeResult) bool {
+		since, active := monitoring.ValidSince(r.Hostname, time.Now())
+		return !active || r.CheckedAt.Before(since)
+	})
 	if err := c.store.AddProbeResults(ctx, results); err != nil {
 		return fmt.Errorf("save probe results: %w", err)
 	}
@@ -78,6 +97,10 @@ func (c *Collector) ProbeOnce(ctx context.Context, p Prober) error {
 	var events []store.Event
 	for _, r := range results {
 		prev, existed := previous[r.Hostname]
+		// After a break the first result is news even if it is the old one.
+		if since, _ := monitoring.ValidSince(r.Hostname, time.Now()); prev.CheckedAt.Before(since) {
+			prev, existed = store.ProbeResult{}, false
+		}
 		if existed && prev.Class == r.Class {
 			continue
 		}
