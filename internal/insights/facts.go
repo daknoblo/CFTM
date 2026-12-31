@@ -100,6 +100,9 @@ type Facts struct {
 	Lines    int
 	Patterns int
 	Since    time.Time
+	// Judged are the fingerprints of the log messages of the last 24 hours that
+	// are part of the request.
+	Judged []string
 
 	aliases []alias
 }
@@ -207,6 +210,9 @@ func Build(in Input) Facts {
 		}
 		if i >= maxLogEvidence {
 			continue
+		}
+		if p.Recent > 0 {
+			f.Judged = append(f.Judged, p.Fingerprint)
 		}
 		// Stored text was scrubbed before. Once more costs nothing and covers rows
 		// written by an older version.

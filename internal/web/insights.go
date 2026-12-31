@@ -147,10 +147,12 @@ type LogPattern struct {
 	FirstSeen   time.Time `json:"firstSeen"`
 	LastSeen    time.Time `json:"lastSeen"`
 	// Meaning is outage, trouble, unknown or harmless, whatever the level says.
-	Meaning string `json:"meaning"`
-	// Code is what the message is muted by.
-	Code  string `json:"-"`
-	Muted bool   `json:"muted"`
+	Meaning     string `json:"meaning"`
+	Fingerprint string `json:"-"`
+	// Code and Subject are what the message is muted by.
+	Code    string `json:"-"`
+	Subject string `json:"-"`
+	Muted   bool   `json:"muted"`
 	// Trend counts per hour, oldest first.
 	Trend []TrendHour `json:"-"`
 }

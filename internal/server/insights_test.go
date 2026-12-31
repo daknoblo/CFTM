@@ -191,7 +191,7 @@ func TestInsightState(t *testing.T) {
 	}
 
 	run := func(code, urgency string) *store.InsightRun {
-		out := &store.InsightRun{TunnelID: logTunnel, CreatedAt: snap.now.Add(-3 * time.Hour), Status: store.InsightOK, Assessment: "Said by the model."}
+		out := &store.InsightRun{TunnelID: logTunnel, CreatedAt: snap.now.Add(-3 * time.Hour), Status: store.InsightOK, Assessment: "Said by the model.", Judged: []string{"known"}}
 		if code != "" {
 			out.Recommendations = `[{"code":"` + code + `","hostname":"media.example.com","urgency":"` + urgency + `","title":"Look",
 				"evidence":[{"kind":"log_pattern","hostname":"media.example.com","text":"Service not running: refused"}]}]`
@@ -200,7 +200,7 @@ func TestInsightState(t *testing.T) {
 	}
 	log := func(meaning string, recent int) web.LogRecording {
 		return web.LogRecording{Percent: 25, Patterns: []web.LogPattern{{Label: "Service not running", Text: "refused", Meaning: meaning,
-			Hostname: "media.example.com", Recent: recent, FirstSeen: snap.now.Add(-5 * time.Hour)}}}
+			Hostname: "media.example.com", Recent: recent, Fingerprint: "known"}}}
 	}
 	changed := func(l web.LogRecording, change func(*web.LogRecording)) web.LogRecording { change(&l); return l }
 	unchecked := run("", "")
@@ -224,10 +224,11 @@ func TestInsightState(t *testing.T) {
 		{"an outage the assessment does not mention", run("", ""), outage, nil, "warning", "Said by the model.", true},
 		{"an outage that is over", run("", ""), log("outage", 0), nil, "ok", "Said by the model.", false},
 		{"trouble the model has judged", run("", ""), log("trouble", 500), nil, "ok", "Said by the model.", false},
-		{"trouble that began after the assessment", run("", ""), changed(log("trouble", 500), func(l *web.LogRecording) { l.Patterns[0].FirstSeen = snap.now }),
+		{"trouble the model was not told of", run("", ""), changed(log("trouble", 500), func(l *web.LogRecording) { l.Patterns[0].Fingerprint = "new" }),
 			nil, "warning", "Said by the model.", true},
 		{"trouble in an answer that was dropped", unchecked, log("trouble", 500), nil, "warning", "Said by the model.", true},
 		{"a recommendation about something that is over", run("insight_origin_refused", "critical"), log("outage", 0), nil, "ok", "What the last assessment found", false},
+		{"a check that fails after the outage in the log is over", run("insight_origin_refused", "critical"), log("outage", 0), failed, "warning", "What the last assessment found", true},
 		{"the same while nobody listened", run("insight_origin_refused", "critical"), changed(log("outage", 0), func(l *web.LogRecording) { l.Missing = 20 * time.Hour }),
 			nil, "critical", "Said by the model.", false},
 		{"a muted outage the assessment leaves out", run("", ""), changed(outage, func(l *web.LogRecording) {
@@ -251,6 +252,39 @@ func TestInsightState(t *testing.T) {
 		got := srv.insightState(t.Context(), snap, tunnel, tt.run, tt.logs)
 		if got.Level != tt.level || !strings.HasPrefix(got.Sentence, tt.sentence) || (got.Later != "") != tt.later {
 			t.Errorf("%s: %+v, want %s, %q and later = %v", tt.name, got, tt.level, tt.sentence, tt.later)
+		}
+	}
+}
+
+// Messages that belong to no hostname are muted by their service, one at a time.
+func TestMutingAMessageWithoutAHostname(t *testing.T) {
+	srv, h := newTestServer(t)
+	addLogTunnel(t, srv)
+	srv.recorder = tunnellog.NewRecorder(nil, srv.store, tunnellog.Config{Session: time.Minute}, nil, srv.log)
+	now := time.Now()
+	var patterns []store.LogPattern
+	for _, name := range []string{"proxy", "storage"} {
+		patterns = append(patterns, store.LogPattern{Fingerprint: name, Category: tunnellog.CategoryRefused, Service: "http://" + name + ":80", Count: 5, FirstSeen: now, LastSeen: now})
+	}
+	if err := srv.store.AddLogPatterns(t.Context(), logTunnel, patterns, 10); err != nil {
+		t.Fatal(err)
+	}
+	form := `name="hostname" value="http://proxy:80"`
+	if body := get(t, h, "/tunnels/"+logTunnel).Body.String(); !strings.Contains(body, form) {
+		t.Fatalf("the page lacks %s", form)
+	}
+	post(t, h, "/findings/ignore", url.Values{"code": {"insight_origin_refused"}, "tunnel": {logTunnel}, "hostname": {"http://proxy:80"}})
+	snap, err := srv.loadSnapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := srv.logRecording(t.Context(), snap, store.Tunnel{ID: logTunnel, Name: "home-lab"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range got.Patterns {
+		if p.Muted != (p.Fingerprint == "proxy") {
+			t.Errorf("%s: muted = %v", p.Fingerprint, p.Muted)
 		}
 	}
 }

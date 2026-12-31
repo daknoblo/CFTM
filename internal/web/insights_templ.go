@@ -2316,7 +2316,7 @@ func logMessage(tunnelID string, p LogPattern) templ.Component {
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			templ_7745c5c3_Err = findingForm("/findings/ignore", tunnelID, Finding{Code: p.Code, Hostname: p.Hostname, Message: p.Label}, "Mute this message", "btn-link").Render(ctx, templ_7745c5c3_Buffer)
+			templ_7745c5c3_Err = findingForm("/findings/ignore", tunnelID, Finding{Code: p.Code, Hostname: p.Subject, Message: p.Label}, "Mute this message", "btn-link").Render(ctx, templ_7745c5c3_Buffer)
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}

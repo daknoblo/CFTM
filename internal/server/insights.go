@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -156,7 +157,12 @@ func (s *Server) insightState(ctx context.Context, snap snapshot, t store.Tunnel
 	var assessedProblems []insights.Recommendation
 	over := false
 	if run != nil {
-		assessedProblems = insights.Decode(*run)
+		// Advice about something that is over does not explain what fails now.
+		assessedProblems = slices.DeleteFunc(insights.Decode(*run), func(r insights.Recommendation) bool {
+			return !slices.ContainsFunc(r.Evidence, func(e insights.Evidence) bool {
+				return current(e.Kind, e.Hostname, e.Service, e.Text, logs)
+			})
+		})
 		recommendations := toWebRun(*run, snap.ignored).Recommendations
 		markOver(recommendations, logs)
 		for _, r := range recommendations {
@@ -180,7 +186,7 @@ func (s *Server) insightState(ctx context.Context, snap snapshot, t store.Tunnel
 			continue
 		}
 		// What merely looks like trouble is for the model to judge, if it could.
-		judged := run != nil && run.Discarded == 0 && p.FirstSeen.Before(run.CreatedAt)
+		judged := run != nil && run.Discarded == 0 && slices.Contains(run.Judged, p.Fingerprint)
 		if p.Meaning != string(tunnellog.MeaningOutage) && (judged || p.Meaning != string(tunnellog.MeaningTrouble) || p.Recent < notableTrouble) {
 			continue
 		}
@@ -273,20 +279,22 @@ func patternAssessed(problems []insights.Recommendation, p web.LogPattern) bool 
 	return false
 }
 
+// current reports whether evidence may still hold. Only of a log message is it
+// known that it is over, and only if somebody listened.
+func current(kind, hostname, service, text string, logs web.LogRecording) bool {
+	return kind != insights.KindLog || logs.Percent == 0 || logs.Missing > insights.Window/2 ||
+		slices.ContainsFunc(logs.Patterns, func(p web.LogPattern) bool {
+			return p.Recent > 0 && hostname == p.Hostname && service == p.Service && text == p.Label+": "+p.Text
+		})
+}
+
 // markOver marks the recommendations that rest on nothing but log messages which
-// have not occurred for a day, provided somebody listened. They go to the end.
+// have not occurred for a day. They go to the end.
 func markOver(list []web.Recommendation, logs web.LogRecording) {
-	if logs.Percent == 0 || logs.Missing > insights.Window/2 {
-		return
-	}
 	for i, r := range list {
-		over := len(r.Evidence) > 0
-		for _, e := range r.Evidence {
-			over = over && e.Kind == insights.KindLog && !slices.ContainsFunc(logs.Patterns, func(p web.LogPattern) bool {
-				return p.Recent > 0 && e.Hostname == p.Hostname && e.Service == p.Service && e.Text == p.Label+": "+p.Text
-			})
-		}
-		list[i].Over = over
+		list[i].Over = !slices.ContainsFunc(r.Evidence, func(e web.InsightEvidence) bool {
+			return current(e.Kind, e.Hostname, e.Service, e.Text, logs)
+		})
 	}
 	slices.SortStableFunc(list, func(a, b web.Recommendation) int {
 		switch {
@@ -398,10 +406,13 @@ func (s *Server) logRecording(ctx context.Context, snap snapshot, t store.Tunnel
 	heard := heardHours(coverage, now)
 	for _, p := range patterns {
 		label, explanation := tunnellog.Describe(p.Category)
+		// The same as in a recommendation about nothing but this message.
+		subject := cmp.Or(p.Hostname, p.Service)
 		out.Patterns = append(out.Patterns, web.LogPattern{
 			Label: label, Explanation: explanation, Level: p.Level, Text: p.Template, Hostname: p.Hostname, Service: p.Service,
 			Count: p.Count, Recent: p.Recent, FirstSeen: p.FirstSeen, LastSeen: p.LastSeen,
-			Code: insights.MuteCode(p), Muted: snap.ignored[store.FindingRef{Code: insights.MuteCode(p), TunnelID: t.ID, Hostname: p.Hostname}],
+			Fingerprint: p.Fingerprint, Code: insights.MuteCode(p), Subject: subject,
+			Muted:   snap.ignored[store.FindingRef{Code: insights.MuteCode(p), TunnelID: t.ID, Hostname: strings.ToLower(subject)}],
 			Meaning: string(tunnellog.MeaningOf(p.Category)), Trend: trendOf(hours[p.Fingerprint], heard, now),
 		})
 	}

@@ -370,7 +370,7 @@ func (s *Service) Assess(ctx context.Context, tunnelID, trigger string, now time
 
 	run := store.InsightRun{
 		TunnelID: tunnelID, CreatedAt: in.Now, Trigger: trigger, Model: answer.Model, Status: store.InsightOK,
-		Payload: facts.Payload, Digest: digest, LogLines: facts.Lines, LogPatterns: facts.Patterns,
+		Payload: facts.Payload, Digest: digest, Judged: facts.Judged, LogLines: facts.Lines, LogPatterns: facts.Patterns,
 		DataSince: facts.Since, Coverage: in.Coverage.Share,
 		InputTokens: answer.InputTokens, OutputTokens: answer.OutputTokens,
 	}

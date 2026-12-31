@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"time"
 )
 
@@ -27,8 +28,10 @@ type InsightRun struct {
 	// Discarded counts recommendations that did not pass the checks.
 	Discarded int
 	// Payload is exactly what was sent, Digest identifies its content.
-	Payload      string
-	Digest       string
+	Payload string
+	Digest  string
+	// Judged are the fingerprints of the current log messages that were sent.
+	Judged       []string
 	LogLines     int
 	LogPatterns  int
 	DataSince    time.Time
@@ -50,11 +53,11 @@ func (s *Store) AddInsightRun(ctx context.Context, r InsightRun) error {
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO insight_runs (tunnel_id, created_at, trigger, model, status, error, assessment,
 				recommendations, discarded, payload, digest, log_lines, log_patterns, data_since, coverage,
-				input_tokens, output_tokens)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				input_tokens, output_tokens, judged)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			r.TunnelID, toUnix(r.CreatedAt), r.Trigger, r.Model, r.Status, r.Error, r.Assessment,
 			r.Recommendations, r.Discarded, r.Payload, r.Digest, r.LogLines, r.LogPatterns, toUnix(r.DataSince), r.Coverage,
-			r.InputTokens, r.OutputTokens); err != nil {
+			r.InputTokens, r.OutputTokens, strings.Join(r.Judged, " ")); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx,
@@ -71,7 +74,7 @@ func (s *Store) AddInsightRun(ctx context.Context, r InsightRun) error {
 func (s *Store) InsightRuns(ctx context.Context, tunnelID string, limit int) ([]InsightRun, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, tunnel_id, created_at, trigger, model, status, error, assessment, recommendations,
-			discarded, payload, digest, log_lines, log_patterns, data_since, coverage, input_tokens, output_tokens
+			discarded, payload, digest, log_lines, log_patterns, data_since, coverage, input_tokens, output_tokens, judged
 		 FROM insight_runs WHERE tunnel_id = ? AND (id IN
 			(SELECT id FROM insight_runs WHERE tunnel_id = ? ORDER BY id DESC LIMIT ?) OR id = `+lastGoodRun+`)
 		 ORDER BY id DESC`, tunnelID, tunnelID, limit, tunnelID)
@@ -85,12 +88,14 @@ func (s *Store) InsightRuns(ctx context.Context, tunnelID string, limit int) ([]
 		var (
 			r              InsightRun
 			created, since int64
+			judged         string
 		)
 		if err := rows.Scan(&r.ID, &r.TunnelID, &created, &r.Trigger, &r.Model, &r.Status, &r.Error, &r.Assessment,
 			&r.Recommendations, &r.Discarded, &r.Payload, &r.Digest, &r.LogLines, &r.LogPatterns, &since, &r.Coverage,
-			&r.InputTokens, &r.OutputTokens); err != nil {
+			&r.InputTokens, &r.OutputTokens, &judged); err != nil {
 			return nil, err
 		}
+		r.Judged = strings.Fields(judged)
 		r.CreatedAt, r.DataSince = fromUnix(created), fromUnix(since)
 		out = append(out, r)
 	}

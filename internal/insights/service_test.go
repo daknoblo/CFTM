@@ -113,6 +113,9 @@ func TestAssessStoresACheckedResult(t *testing.T) {
 	if e := recs[0].Evidence[0]; e.Count != 2 || e.FirstSeen.IsZero() || !strings.Contains(e.Text, "connection refused") {
 		t.Errorf("evidence = %+v, want the counted message", e)
 	}
+	if len(run.Judged) != 1 {
+		t.Errorf("judged = %v, want the one message that was sent", run.Judged)
+	}
 	if run.InputTokens != 1000 || run.OutputTokens != 200 {
 		t.Errorf("tokens = %d and %d, want 1000 and 200", run.InputTokens, run.OutputTokens)
 	}

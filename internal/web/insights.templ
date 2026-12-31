@@ -473,7 +473,7 @@ templ logMessage(tunnelID string, p LogPattern) {
 				</div>
 				if !p.quiet() && p.Meaning != "unknown" {
 					<div class="-ml-1">
-						@findingForm("/findings/ignore", tunnelID, Finding{Code: p.Code, Hostname: p.Hostname, Message: p.Label}, "Mute this message", "btn-link")
+						@findingForm("/findings/ignore", tunnelID, Finding{Code: p.Code, Hostname: p.Subject, Message: p.Label}, "Mute this message", "btn-link")
 					</div>
 				}
 			</div>
