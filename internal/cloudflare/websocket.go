@@ -90,7 +90,12 @@ func dialWS(ctx context.Context, transport http.RoundTripper, target *url.URL, h
 	// a client timeout would end the stream.
 	resp, err := transport.RoundTrip(req) //nolint:bodyclose // closed below or owned by the connection
 	if err != nil {
-		return nil, 0, withoutURL(err)
+		// net/http quotes parts of a malformed answer, which may repeat the address
+		// and with it the token.
+		if ctx.Err() != nil {
+			return nil, 0, errors.New("connecting to the log stream took too long")
+		}
+		return nil, 0, errors.New("connecting to the log stream failed")
 	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		_ = resp.Body.Close()
@@ -107,15 +112,6 @@ func dialWS(ctx context.Context, transport http.RoundTripper, target *url.URL, h
 	c.heard.Store(time.Now().UnixNano())
 	c.watchdog = time.AfterFunc(c.silence, func() { _ = rwc.Close() })
 	return c, resp.StatusCode, nil
-}
-
-// withoutURL drops the wrapper that prints the request URL.
-func withoutURL(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		return urlErr.Err
-	}
-	return err
 }
 
 // close says goodbye and drops the connection. It is safe to call twice.

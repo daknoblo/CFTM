@@ -28,31 +28,47 @@ type Coverage struct {
 	Lines  int
 }
 
+// openGrace bridges the time since a running session was last written down.
+const openGrace = 30 * time.Second
+
 // CoverageOf works out what was recorded. A moment counts as recorded only if
-// every connector that is registered now and was running then had an open
-// session: a request may arrive through any of them.
+// every connector known to have run then had an open session: a request may
+// arrive through any of them. Rows without a length mark an attempt that failed
+// or the moment recording stopped.
 func CoverageOf(sessions []store.LogSession, connectors []store.Connector, from, to time.Time) Coverage {
 	c := Coverage{Window: Span{from, to}}
 	byConnector := map[string][]Span{}
 	var all []Span
+	// alive is when a connector ran, as far as it is known.
+	alive := map[string]Span{}
 	for _, s := range sessions {
+		if s.EndReason == "" && to.Sub(s.EndedAt) < openGrace {
+			s.EndedAt = to
+		}
 		c.Lines += s.Lines
 		c.Bursts += s.Bursts
 		span := Span{s.StartedAt, s.EndedAt}
 		all = append(all, span)
 		byConnector[s.ConnectorID] = append(byConnector[s.ConnectorID], span)
+		life, known := alive[s.ConnectorID]
+		if !known {
+			life = span
+		}
+		if span.To.After(life.To) {
+			life.To = span.To
+		}
+		alive[s.ConnectorID] = life
 	}
-	recorded := merge(all, from, to)
 	for _, connector := range connectors {
-		since := connector.RunAt
-		if since.Before(from) {
-			since = from
+		alive[connector.ID] = Span{connector.RunAt, to}
+	}
+
+	recorded := merge(all, from, to)
+	for id, life := range alive {
+		for _, span := range merge([]Span{life}, from, to) {
+			missing := invert(merge(byConnector[id], span.From, span.To), span.From, span.To)
+			recorded = intersect(recorded, invert(missing, from, to))
 		}
-		if !since.Before(to) {
-			continue
-		}
-		missing := invert(merge(byConnector[connector.ID], since, to), since, to)
-		recorded = intersect(recorded, invert(missing, from, to))
 	}
 
 	c.Recorded = recorded
@@ -64,20 +80,29 @@ func CoverageOf(sessions []store.LogSession, connectors []store.Connector, from,
 		c.Share = float64(total) / float64(window)
 	}
 	for _, s := range invert(recorded, from, to) {
-		c.Gaps = append(c.Gaps, Gap{Span: s, Reason: reasonFor(sessions, s)})
+		c.Gaps = append(c.Gaps, explain(sessions, s)...)
 	}
 	return c
 }
 
-// reasonFor names what ended the last session before a gap.
-func reasonFor(sessions []store.LogSession, gap Span) string {
-	reason := ""
+// explain names what ended the last session before a gap, and divides the gap
+// where something else kept recording from going on.
+func explain(sessions []store.LogSession, gap Span) []Gap {
+	var out []Gap
+	current := Gap{Span: gap}
 	for _, s := range sessions {
-		if !s.EndedAt.After(gap.From.Add(time.Second)) && s.EndReason != "" {
-			reason = s.EndReason
+		switch {
+		case s.EndReason == "" || !s.EndedAt.Before(gap.To):
+		case !s.EndedAt.After(gap.From.Add(time.Second)):
+			current.Reason = s.EndReason
+		case s.EndReason != current.Reason:
+			before := current
+			before.To = s.EndedAt
+			out = append(out, before)
+			current = Gap{Span: Span{s.EndedAt, gap.To}, Reason: s.EndReason}
 		}
 	}
-	return reason
+	return append(out, current)
 }
 
 func merge(spans []Span, from, to time.Time) []Span {

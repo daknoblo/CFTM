@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -66,6 +67,8 @@ const (
 	maxPending = 256
 	maxSeen    = 512
 )
+
+var foreignPort = regexp.MustCompile(`(\[(?:loopback|private-ip|public-ip|ip|host)\]):\d+`)
 
 // Names lists the host names an ingress configuration already contains.
 func Names(rules []store.IngressRule) scrub.Names {
@@ -209,6 +212,10 @@ func (b *Batch) pattern(line cloudflare.LogLine) store.LogPattern {
 	if matched {
 		p.Hostname = strings.ToLower(rule.Hostname)
 		p.Service = scrub.Service(rule.Service, b.known)
+	} else {
+		// Without a rule the port was chosen by whoever connects, for example
+		// through a private network. A port scan must not look like many problems.
+		p.Template = foreignPort.ReplaceAllString(p.Template, "$1:N")
 	}
 	sum := sha256.Sum256([]byte(strings.Join([]string{p.Level, p.Event, p.Category, p.Hostname, p.Service, p.Template}, "\x00")))
 	p.Fingerprint = hex.EncodeToString(sum[:8])

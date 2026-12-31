@@ -79,6 +79,7 @@ func run() error {
 		PollInterval:       cfg.PollInterval,
 		ConfigRefreshEvery: cfg.ConfigRefreshEvery,
 		RetentionDays:      cfg.RetentionDays,
+		LogRetentionDays:   cfg.LogsRetentionDays,
 		ExpectedCountries:  toSet(cfg.ExpectedCountries),
 	}, logger)
 
@@ -230,6 +231,7 @@ func newInsights(cfg config.Config, cf *cloudflare.Client, coll *collector.Colle
 	return recorder, insights.New(client, st, recorder, insights.Config{
 		Interval: cfg.AIInterval, MonthlyBudget: cfg.AIMonthlyBudget,
 		PriceInput: cfg.AIPriceInput, PriceOutput: cfg.AIPriceOutput, SendHostnames: cfg.AISendHostnames,
+		LogRetention: time.Duration(cfg.LogsRetentionDays) * 24 * time.Hour,
 	}, logger), nil
 }
 

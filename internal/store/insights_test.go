@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -114,7 +115,17 @@ func TestLogPatternsAreCountedAndLimited(t *testing.T) {
 		}
 	}
 
-	if err := s.PruneLogs(t.Context(), now.Add(time.Hour)); err != nil {
+	// A quiet pattern makes room for a new one.
+	add("e", 1, now.Add(25*time.Hour))
+	got, err = s.LogPatterns(t.Context(), "t1", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if listed := slices.ContainsFunc(got, func(p LogPattern) bool { return p.Fingerprint == "e" }); !listed || len(got) != 3 {
+		t.Errorf("patterns = %+v, want the new one in place of a quiet one", got)
+	}
+
+	if err := s.PruneLogs(t.Context(), now.Add(26*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := s.LogPatterns(t.Context(), "", now); len(got) != 0 {

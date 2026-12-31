@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -64,6 +65,13 @@ func (s *Store) AddLogPatterns(ctx context.Context, tunnelID string, patterns []
 			}
 			if exists == 0 && p.Fingerprint != LogOverflow {
 				if total >= maxPatterns {
+					evicted, err := evictLogPattern(ctx, tx, tunnelID, p.LastSeen.Add(-24*time.Hour))
+					if err != nil {
+						return err
+					}
+					total -= evicted
+				}
+				if total >= maxPatterns {
 					p = LogPattern{Fingerprint: LogOverflow, Category: LogOverflow, Level: p.Level, Event: p.Event,
 						Template: "Further messages that were only counted, because the pattern limit was reached",
 						Count:    p.Count, FirstSeen: p.FirstSeen, LastSeen: p.LastSeen}
@@ -92,6 +100,30 @@ func (s *Store) AddLogPatterns(ctx context.Context, tunnelID string, patterns []
 		}
 		return nil
 	})
+}
+
+// evictLogPattern makes room by dropping the pattern that has been quiet the
+// longest, if it has been quiet since the given time.
+func evictLogPattern(ctx context.Context, tx *sql.Tx, tunnelID string, quietSince time.Time) (int, error) {
+	var fingerprint string
+	err := tx.QueryRowContext(ctx,
+		`SELECT fingerprint FROM log_patterns WHERE tunnel_id = ? AND fingerprint <> ? AND last_seen < ?
+		 ORDER BY last_seen, fingerprint LIMIT 1`, tunnelID, LogOverflow, toUnix(quietSince)).Scan(&fingerprint)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("store: find quiet log pattern: %w", err)
+	}
+	for _, stmt := range []string{
+		`DELETE FROM log_patterns WHERE tunnel_id = ? AND fingerprint = ?`,
+		`DELETE FROM log_pattern_hours WHERE tunnel_id = ? AND fingerprint = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt, tunnelID, fingerprint); err != nil {
+			return 0, fmt.Errorf("store: evict log pattern: %w", err)
+		}
+	}
+	return 1, nil
 }
 
 // LogPatterns returns the patterns of a tunnel, errors and frequent ones first.

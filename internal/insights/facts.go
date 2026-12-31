@@ -105,7 +105,10 @@ type Facts struct {
 // Empty reports that there is nothing to assess.
 func (f Facts) Empty() bool { return len(f.Evidence) == 0 }
 
-type alias struct{ name, placeholder string }
+type alias struct {
+	name, placeholder string
+	re                *regexp.Regexp
+}
 
 type wireEvidence struct {
 	ID       string `json:"id"`
@@ -158,11 +161,21 @@ type wireReference struct {
 // calculate, so the model does not have to.
 func Build(in Input) Facts {
 	known := tunnellog.Names(in.Ingress)
-	names := func(host string) bool { return known(host) || strings.EqualFold(host, in.Tunnel.Name) }
+	names := func(host string) bool {
+		return known(host) || strings.EqualFold(host, in.Tunnel.Name) || placeholderRe.FindString(host) == host
+	}
+	var aliases []alias
+	if !in.SendHostnames {
+		aliases = aliasesFor(in)
+	}
+	// Names go first: scrubbing could cut a name into pieces that are no longer
+	// recognized.
+	private := func(s string) string { return scrub.Private(replaceNames(s, aliases), names) }
+	service := func(s string) string { return scrub.Service(replaceNames(s, aliases), names) }
 
-	f := Facts{Evidence: map[string]Evidence{}, Since: in.Now.Add(-Window)}
+	f := Facts{Evidence: map[string]Evidence{}, aliases: aliases, Since: in.Now.Add(-Window)}
 	payload := wirePayload{
-		Now: stamp(in.Now), Tunnel: scrub.Private(in.Tunnel.Name, names), Status: scrub.Printable(in.Tunnel.Status, 20),
+		Now: stamp(in.Now), Tunnel: private(in.Tunnel.Name), Status: scrub.Printable(in.Tunnel.Status, 20),
 		Latest: scrub.Printable(in.LatestRelease, 20), Evidence: []wireEvidence{}, Ingress: []wireRule{}, Cloudflared: []string{},
 		Recording: wireRecording{Enabled: in.LogsEnabled, Percent: int(in.Coverage.Share * 100), Partial: in.Coverage.Share < 1 || in.Coverage.Bursts > 0},
 		Reference: wireReference{EdgePort: 7844, OriginDownStatus: 502, NoConnectorError: 1033, ExpectedConnection: collector.ExpectedConnections},
@@ -173,11 +186,13 @@ func Build(in Input) Facts {
 		}
 	}
 	var digest []string
-	add := func(id string, w wireEvidence, e Evidence) {
-		w.ID, w.Type, w.Hostname = id, e.Kind, e.Hostname
+	// news is what makes a fact a different one. Figures that move by themselves,
+	// such as a share or the days until something expires, are none.
+	add := func(id string, w wireEvidence, e Evidence, news ...any) {
+		w.ID, w.Type, w.Hostname = id, e.Kind, replaceNames(e.Hostname, aliases)
 		payload.Evidence = append(payload.Evidence, w)
 		f.Evidence[id] = e
-		digest = append(digest, fmt.Sprint(e.topic, e.Hostname, e.Service, w.Message, w.Total))
+		digest = append(digest, fmt.Sprint(e.topic, "|", e.Hostname, "|", e.Service, "|", fmt.Sprint(news...)))
 	}
 
 	for i, p := range rankPatterns(in.Patterns) {
@@ -191,24 +206,33 @@ func Build(in Input) Facts {
 		}
 		// Stored text was scrubbed before. Once more costs nothing and covers rows
 		// written by an older version.
-		message, service := scrub.Private(p.Template, names), scrub.Service(p.Service, names)
 		label, _ := tunnellog.Describe(p.Category)
+		topic := p.Category
+		if topic == tunnellog.CategoryOther || topic == tunnellog.CategoryEdge {
+			// These cover unrelated problems, which must not be muted together.
+			topic += "_" + p.Fingerprint
+		}
 		add(fmt.Sprintf("L%d", i+1), wireEvidence{
-			Category: p.Category, Level: p.Level, Message: message, Service: service,
+			Category: p.Category, Level: p.Level, Message: private(p.Template), Service: service(p.Service),
 			Total: p.Count, Recent: &p.Recent, First: stamp(p.FirstSeen), Last: stamp(p.LastSeen),
 		}, Evidence{
 			Kind: KindLog, Text: label + ": " + p.Template, Hostname: p.Hostname, Service: p.Service,
-			Count: p.Count, Recent: p.Recent, FirstSeen: p.FirstSeen, LastSeen: p.LastSeen, topic: p.Category,
-		})
+			Count: p.Count, Recent: p.Recent, FirstSeen: p.FirstSeen, LastSeen: p.LastSeen, topic: topic,
+		}, p.Fingerprint, p.Count)
 	}
 
 	for i, finding := range in.Findings {
 		if i >= maxFindingEvidence {
 			break
 		}
+		message := private(finding.Message)
+		if finding.Code == collector.FindingAccessBypass {
+			// The original lists the names of policies.
+			message = "An Access application waives its rules for this hostname, so requests are neither checked nor logged"
+		}
 		add(fmt.Sprintf("F%d", i+1),
-			wireEvidence{Category: finding.Code, Level: string(finding.Severity), Message: scrub.Private(finding.Message, names)},
-			Evidence{Kind: KindFinding, Text: finding.Message, Hostname: finding.Hostname, topic: finding.Code})
+			wireEvidence{Category: finding.Code, Level: string(finding.Severity), Message: message},
+			Evidence{Kind: KindFinding, Text: finding.Message, Hostname: finding.Hostname, topic: finding.Code}, finding.Severity)
 	}
 
 	logged := map[string]bool{}
@@ -228,31 +252,29 @@ func Build(in Input) Facts {
 		}
 		text += fmt.Sprintf(", %d of %d checks failed in the last 24 hours", p.Failures, p.Checks)
 		add(fmt.Sprintf("P%d", probes), wireEvidence{Category: p.Class, Message: text},
-			Evidence{Kind: KindProbe, Text: text, Hostname: p.Hostname, topic: "probe"})
+			Evidence{Kind: KindProbe, Text: text, Hostname: p.Hostname, topic: "probe"}, p.Class, p.Failures > 0)
 	}
 
 	if in.Uptime.Observed && (in.Uptime.Changes > 0 || in.Tunnel.Status != "healthy") {
 		text := fmt.Sprintf("Tunnel is %s, healthy for %.1f%% of the last 24 hours with %d status changes",
 			payload.Status, in.Uptime.Percent(), in.Uptime.Changes)
-		add("U1", wireEvidence{Message: text}, Evidence{Kind: KindAvailability, Text: text, topic: "availability"})
-		// The percentage moves by itself. Only a change of status is news.
-		digest[len(digest)-1] = fmt.Sprint("availability", payload.Status, in.Uptime.Changes)
+		add("U1", wireEvidence{Message: text}, Evidence{Kind: KindAvailability, Text: text, topic: "availability"}, payload.Status, in.Uptime.Changes)
 	}
 
 	for _, r := range in.Ingress {
-		if r.Hostname == "" || len(payload.Ingress) >= maxIngress {
+		if r.Hostname == "" {
+			continue
+		}
+		digest = append(digest, fmt.Sprint("ingress|", r.Hostname, "|", r.Service, "|", r.OriginRequest))
+		if len(payload.Ingress) >= maxIngress {
 			continue
 		}
 		payload.Ingress = append(payload.Ingress, wireRule{
-			Hostname: r.Hostname, Service: scrub.Service(r.Service, names),
+			Hostname: replaceNames(r.Hostname, aliases), Service: service(r.Service),
 			NoTLSVerify: strings.Contains(r.OriginRequest, `"noTLSVerify":true`),
 		})
 	}
 
-	if !in.SendHostnames {
-		f.aliases = aliasesFor(in)
-		payload = replaceNames(payload, f.aliases)
-	}
 	// Not indented: every space would be paid for.
 	encoded, err := json.Marshal(payload)
 	if err != nil {
@@ -307,7 +329,8 @@ func aliasesFor(in Input) []alias {
 		}
 		seen[name] = true
 		number[kind]++
-		out = append(out, alias{name, fmt.Sprintf("%s-%d", kind, number[kind])})
+		out = append(out, alias{name, fmt.Sprintf("%s-%d", kind, number[kind]),
+			regexp.MustCompile(`(?i)(^|[^a-z0-9.-])` + regexp.QuoteMeta(name) + `($|[^a-z0-9-])`)})
 	}
 	add("tunnel", in.Tunnel.Name)
 	for _, r := range in.Ingress {
@@ -334,25 +357,14 @@ func serviceHost(service string) string {
 	return ""
 }
 
-func replaceNames(p wirePayload, aliases []alias) wirePayload {
-	replace := func(s string) string {
-		for _, a := range aliases {
-			re := regexp.MustCompile(`(?i)(^|[^a-z0-9.-])` + regexp.QuoteMeta(a.name) + `($|[^a-z0-9-])`)
-			// Twice, because neighbors share the character between them.
-			s = re.ReplaceAllString(s, "${1}"+a.placeholder+"${2}")
-			s = re.ReplaceAllString(s, "${1}"+a.placeholder+"${2}")
-		}
-		return s
+// replaceNames puts placeholders in the place of names.
+func replaceNames(s string, aliases []alias) string {
+	for _, a := range aliases {
+		// Twice, because neighbors share the character between them.
+		s = a.re.ReplaceAllString(s, "${1}"+a.placeholder+"${2}")
+		s = a.re.ReplaceAllString(s, "${1}"+a.placeholder+"${2}")
 	}
-	p.Tunnel = replace(p.Tunnel)
-	for i := range p.Evidence {
-		e := &p.Evidence[i]
-		e.Message, e.Hostname, e.Service = replace(e.Message), replace(e.Hostname), replace(e.Service)
-	}
-	for i := range p.Ingress {
-		p.Ingress[i].Hostname, p.Ingress[i].Service = replace(p.Ingress[i].Hostname), replace(p.Ingress[i].Service)
-	}
-	return p
+	return s
 }
 
 var placeholderRe = regexp.MustCompile(`\b(?:tunnel|hostname|service)-\d+\b`)

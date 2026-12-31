@@ -113,7 +113,7 @@ func (s *Server) tunnelInsights(ctx context.Context, t store.Tunnel) (web.Insigh
 		if err != nil {
 			return in, fmt.Errorf("prepare the assessment: %w", err)
 		}
-		if !facts.Empty() {
+		if !facts.Empty() && in.AI.Ready {
 			in.Preview, in.PreviewCost = indent(facts.Payload), money(s.insights.Estimate(facts))
 		}
 	}

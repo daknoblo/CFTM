@@ -20,7 +20,9 @@ var ErrCallNotAllowed = errors.New("cloudflare: call is not on the read-only all
 // resulting token can stream logs and nothing else.
 const logsTokenBody = `{"resources":["logs"]}`
 
-const segment = `[^/]+`
+// segment is an identifier in a path. Escapes and dots are not part of any, and
+// could address something else once a server decodes them.
+const segment = `[A-Za-z0-9_-]+`
 
 // uuidPattern keeps a tunnel identifier from addressing another endpoint.
 const uuidPattern = `[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}`
@@ -71,10 +73,15 @@ func logTokenCall(accountID string) allowedCall {
 
 func hasNoBody(body []byte) bool { return len(body) == 0 }
 
-// isGraphQLQuery accepts a single read operation.
+// isGraphQLQuery accepts a single read operation in exactly the form this
+// package writes it. Repeated keys, which another parser may read differently,
+// do not survive the comparison.
 func isGraphQLQuery(body []byte) bool {
 	var req graphQLRequest
 	if json.Unmarshal(body, &req) != nil {
+		return false
+	}
+	if canonical, err := json.Marshal(req); err != nil || !bytes.Equal(canonical, body) {
 		return false
 	}
 	query := strings.TrimSpace(req.Query)
@@ -92,24 +99,38 @@ type guard struct {
 
 // RoundTrip implements http.RoundTripper.
 func (g *guard) RoundTrip(req *http.Request) (*http.Response, error) {
-	if err := g.check(req); err != nil {
-		if req.Body != nil {
-			_ = req.Body.Close()
-		}
+	body, err := bodyOf(req)
+	if err == nil {
+		err = g.check(req, body)
+	}
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
+	if err != nil {
 		return nil, err
 	}
-	return g.next.RoundTrip(req)
+	// What was checked is what is sent.
+	checked := req.Clone(req.Context())
+	checked.Body, checked.GetBody, checked.ContentLength = nil, nil, 0
+	if len(body) > 0 {
+		checked.Body, checked.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
+	}
+	return g.next.RoundTrip(checked)
 }
 
-func (g *guard) check(req *http.Request) error {
+func (g *guard) check(req *http.Request, body []byte) error {
 	path, inside := strings.CutPrefix(req.URL.EscapedPath(), g.base.EscapedPath())
 	if !inside || req.URL.Scheme != g.base.Scheme || req.URL.Host != g.base.Host ||
 		(req.Host != "" && req.Host != g.base.Host) {
 		return fmt.Errorf("%w: foreign destination", ErrCallNotAllowed)
 	}
-	body, err := bodyOf(req)
-	if err != nil {
-		return err
+	if req.URL.Opaque != "" || req.URL.User != nil {
+		return fmt.Errorf("%w: unusual address", ErrCallNotAllowed)
+	}
+	for name := range req.Header {
+		if strings.Contains(strings.ToLower(name), "method") {
+			return fmt.Errorf("%w: header %s", ErrCallNotAllowed, name)
+		}
 	}
 	for _, call := range g.allowed {
 		if req.Method == call.method && call.path.MatchString(path) && call.body(body) {

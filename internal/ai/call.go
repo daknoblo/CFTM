@@ -75,17 +75,18 @@ func (c *call) ask(ctx context.Context, q Question) (Answer, error) {
 
 		c.log.WarnContext(ctx, "AI request refused", "model", c.model, "status", status, "code", errorCode(body))
 		reason := ErrUnavailable
-		switch status {
-		case http.StatusUnauthorized, http.StatusForbidden:
-			reason = ErrDenied
-		case http.StatusNotFound:
-			reason = ErrModel
-		case http.StatusTooManyRequests:
-			reason = ErrBusy
-		case http.StatusBadRequest, http.StatusUnprocessableEntity:
-			reason = ErrRefused
-		case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+		switch {
+		case status >= 500 || status == http.StatusRequestTimeout:
+			// The model may have finished behind a gateway that gave up.
 			reason = errors.Join(ErrUnavailable, ErrMaybeBilled)
+		case status == http.StatusUnauthorized || status == http.StatusForbidden:
+			reason = ErrDenied
+		case status == http.StatusNotFound:
+			reason = ErrModel
+		case status == http.StatusTooManyRequests:
+			reason = ErrBusy
+		case status == http.StatusBadRequest || status == http.StatusUnprocessableEntity:
+			reason = ErrRefused
 		}
 		return Answer{Model: c.model}, fmt.Errorf("%w (HTTP %d)", reason, status)
 	}
@@ -134,7 +135,8 @@ func (c *call) body(operation string, q Question, format int, limitName string) 
 	return request
 }
 
-// send repeats a request while the service is busy.
+// send repeats a request the service turned away before working on it. Any other
+// failure may have been charged, so it is not repeated.
 func (c *call) send(ctx context.Context, operation string, body any) (int, []byte, error) {
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -145,7 +147,7 @@ func (c *call) send(ctx context.Context, operation string, body any) (int, []byt
 		if err != nil {
 			return 0, nil, err
 		}
-		busy := status == http.StatusTooManyRequests || status == http.StatusBadGateway || status == http.StatusServiceUnavailable
+		busy := status == http.StatusTooManyRequests
 		pause := retryBase << (attempt - 1)
 		if seconds, err := strconv.Atoi(header.Get("Retry-After")); err == nil && seconds >= 0 {
 			pause = time.Duration(min(seconds, 3600)) * time.Second

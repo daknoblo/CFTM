@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,8 @@ type Config struct {
 	// MonthlyBudget and the prices per million tokens share one currency.
 	MonthlyBudget, PriceInput, PriceOutput float64
 	SendHostnames                          bool
+	// LogRetention is the age beyond which log patterns are ignored.
+	LogRetention time.Duration
 }
 
 // Source supplies what the web server derives anyway.
@@ -215,6 +218,9 @@ func (s *Service) gather(ctx context.Context, tunnelID string, now time.Time) (I
 	if in.Patterns, err = s.store.LogPatterns(ctx, tunnelID, since); err != nil {
 		return in, err
 	}
+	in.Patterns = slices.DeleteFunc(in.Patterns, func(p store.LogPattern) bool {
+		return s.cfg.LogRetention > 0 && now.Sub(p.LastSeen) > s.cfg.LogRetention
+	})
 	sessions, err := s.store.LogSessions(ctx, tunnelID, since)
 	if err != nil {
 		return in, err

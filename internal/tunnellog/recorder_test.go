@@ -135,8 +135,8 @@ func TestRecorderReconnectsAfterALoss(t *testing.T) {
 	if len(sessions) != 3 {
 		t.Fatalf("sessions = %+v, want 3", sessions)
 	}
-	if sessions[0].EndReason != reasonLost || sessions[2].EndReason != reasonShutdown {
-		t.Errorf("reasons = %q, %q, want lost and shutdown", sessions[0].EndReason, sessions[2].EndReason)
+	if sessions[0].EndReason != reasonLost || sessions[2].EndReason != reasonNotRunning {
+		t.Errorf("reasons = %q, %q, want lost and not running", sessions[0].EndReason, sessions[2].EndReason)
 	}
 }
 
@@ -162,8 +162,47 @@ func TestRecorderReportsMissingPermission(t *testing.T) {
 	if err := <-f.seen; err == nil {
 		t.Error("observed error = nil, want the refusal")
 	}
-	if got := f.sessions(t); len(got) != 0 {
-		t.Errorf("sessions = %+v, want none", got)
+	if got := f.sessions(t); len(got) != 1 || got[0].EndReason != reasonForbidden || !got[0].EndedAt.Equal(got[0].StartedAt) {
+		t.Errorf("sessions = %+v, want a mark with the reason", got)
+	}
+}
+
+func TestRecorderNotesDowntimeAndLostConnectors(t *testing.T) {
+	edge := &fakeedge.Edge{Serve: func(s *fakeedge.Session) { s.Wait() }}
+	f := newFixture(t, edge, Config{Session: time.Hour})
+	stopped := time.Now().Add(-5 * time.Hour)
+	if err := f.st.SetMeta(t.Context(), metaAlive, "", stopped); err != nil {
+		t.Fatal(err)
+	}
+	f.start(t)
+	eventually(t, "the recording", func() bool { return f.state() == "recording: " })
+	if got := f.sessions(t)[0]; got.EndReason != reasonNotRunning || got.EndedAt.Unix() != stopped.Unix() {
+		t.Errorf("first row = %+v, want a mark at the time recording stopped", got)
+	}
+	if _, err := f.st.ReplaceConnectors(t.Context(), testTunnel, nil, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the lost connector", func() bool {
+		s := f.sessions(t)
+		return len(s) == 3 && s[1].EndReason == reasonGone && s[2].EndReason == reasonGone
+	})
+}
+
+// Two connectors that started at different times have to end up in step.
+func TestRecorderKeepsConnectorsInStep(t *testing.T) {
+	r := &Recorder{cfg: Config{Session: 5 * time.Minute, Pause: 15 * time.Minute}}
+	start := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for minute := range 60 {
+		now := start.Add(time.Duration(minute) * time.Minute)
+		length := r.length(testTunnel, now)
+		if length <= 0 || length > r.cfg.Session {
+			t.Errorf("length at minute %d = %s, want at most a session", minute, length)
+		}
+		end := now.Add(length)
+		next := end.Add(r.untilWindow(testTunnel, end, 0))
+		if from, _ := r.window(testTunnel, next); !from.Equal(next) {
+			t.Errorf("session at minute %d is followed by one at %s, want the start of a window", minute, next)
+		}
 	}
 }
 

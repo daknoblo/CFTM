@@ -28,19 +28,25 @@ var (
 	headerRe = regexp.MustCompile(`(?i)\b(?:proxy-)?(?:authorization|cookie|set-cookie|x-api-key|api-key|x-auth-[a-z-]+|cf-access-[a-z-]+|x-forwarded-[a-z-]+|cf-connecting-ip)\b["']?\s*[:=].*`)
 	bearerRe = regexp.MustCompile(`(?i)\b(bearer|basic|digest)\s+[A-Za-z0-9._~+/=-]{6,}`)
 	jwtRe    = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]*)*`)
-	secretRe = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|secret|passw(?:or)?d|pwd|apikey|api_key|session|sid|signature|sig|auth|code|key))=[^\s&"',;]+`)
+	secretRe = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|secret|passw(?:or)?d|pwd|pass|api[_-]?key)["']?\s*[=:]\s*|[a-z0-9_-]*(?:session|sid|signature|sig|auth|code|key)=)[^\s&"',;]+`)
+	// Go repeats a broken header line without quoting it.
+	mimeRe = regexp.MustCompile(`(malformed MIME header[^:]*):.*`)
+	// A certificate names machines that are nobody's business.
+	certRe = regexp.MustCompile(`(certificate is valid for )[^:]*`)
+	pathRe = regexp.MustCompile(`(^|[\s(=\[])(?:~|\.{1,2})?/[^\s",;:)\]]+|\b[A-Za-z]:\\[^\s",;)]+`)
 
-	urlRe    = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>` + "`" + `]+`)
+	urlRe    = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"<>` + "`" + `]+`)
 	emailRe  = regexp.MustCompile(`[^\s@"'<>:;,()\[\]]+@[^\s@"'<>:;,()\[\]]+`)
-	quotedRe = regexp.MustCompile("\"(?:[^\"\\\\]|\\\\.)*\"?|`[^`]*`?|(^|[\\s(])'[^']*'")
+	quotedRe = regexp.MustCompile("\"(?:[^\"\\\\]|\\\\.)*\"?|`[^`]*`?|[“„‘][^”“’]*[”“’]?|(^|[\\s(])'[^']*'")
+	// foreignRe finds words outside plain English, which cloudflared does not use.
+	foreignRe = regexp.MustCompile(`[^\s\[\]]*[^\x00-\x7F…\s][^\s\[\]]*`)
 
 	macRe     = regexp.MustCompile(`(?i)\b[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5,7}\b`)
-	ipv4Re    = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`)
-	dashedRe  = regexp.MustCompile(`\b\d{1,3}(?:-\d{1,3}){3}\b`)
+	quadRe    = regexp.MustCompile(`\d+(?:[._-]\d+){3,}`)
 	ipv6Re    = regexp.MustCompile(`(?i)\[?[0-9a-f]*:[0-9a-f:]*:[0-9a-f:.]*(?:%[a-z0-9]+)?\]?`)
 	hostRe    = regexp.MustCompile(`(?i)(?:[a-z0-9_*-]+\.)+[a-z][a-z0-9-]*\.?`)
 	hostPath  = regexp.MustCompile(`(\[host\]|(?:[A-Za-z0-9_-]+\.)+[A-Za-z][A-Za-z0-9-]*)(:\d+)?/[^\s",;)]*`)
-	bareHost  = regexp.MustCompile(`(?i)\b(lookup|dial tcp|dial udp|dial tcp4|dial tcp6) ([a-z0-9_-]+)(:|\s|$)`)
+	bareHost  = regexp.MustCompile(`(?i)\b(dial (?:tcp|udp)[46]?) ([a-z0-9_-]+)(:\d)|\b(lookup) ([a-z0-9_-]+)\.?(:| on |$)`)
 	uuidRe    = regexp.MustCompile(`(?i)\b[0-9a-f]{8}(?:-?[0-9a-f]{4}){3}-?[0-9a-f]{12}\b`)
 	opaqueRe  = regexp.MustCompile(`[A-Za-z0-9_+/=]{8,}`)
 	base64URL = regexp.MustCompile(`[A-Za-z0-9_-]{32,}`)
@@ -49,6 +55,7 @@ var (
 	maskedRe = regexp.MustCompile(`^[a-z][a-z0-9+.-]*://\[(?:loopback|private-ip|public-ip|ip|host)\](?::\d+)?$`)
 
 	pairRe     = regexp.MustCompile(`\S+->`)
+	timeRe     = regexp.MustCompile(`\b\d{1,2}:\d{2}:\d{2}\b`)
 	durationRe = regexp.MustCompile(`\b(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))+\b`)
 	numberRe   = regexp.MustCompile(`(^|[^\w:.\]-])\d+(?:\.\d+)*\b`)
 	spaceRe    = regexp.MustCompile(`\s+`)
@@ -60,22 +67,25 @@ const edgePort = "7844"
 // Private removes personal data and credentials but keeps figures, for text
 // CFTM wrote itself.
 func Private(s string, known Names) string {
-	s = printable(s)
+	s = strings.ReplaceAll(printable(s), "µs", "us")
+	s = mimeRe.ReplaceAllString(s, "$1")
+	s = certRe.ReplaceAllString(s, "${1}[host]")
 	s = headerRe.ReplaceAllString(s, "[headers]")
 	s = bearerRe.ReplaceAllString(s, "$1 [secret]")
 	s = jwtRe.ReplaceAllString(s, "[secret]")
 	s = urlRe.ReplaceAllStringFunc(s, func(raw string) string {
-		trimmed := strings.TrimRight(raw, ".,;:)")
+		trimmed := strings.TrimRight(raw, ".,;:)'")
 		return address(trimmed, known) + raw[len(trimmed):]
 	})
-	s = secretRe.ReplaceAllString(s, "$1=[secret]")
+	s = secretRe.ReplaceAllString(s, "${1}[secret]")
 	s = emailRe.ReplaceAllString(s, "[email]")
 	s = quotedRe.ReplaceAllStringFunc(s, func(quoted string) string { return quotedText(quoted, known) })
+	s = foreignRe.ReplaceAllString(s, "[text]")
+	s = pathRe.ReplaceAllString(s, "${1}[path]")
 	s = macRe.ReplaceAllString(s, "[id]")
 	s = uuidRe.ReplaceAllString(s, "[id]")
 	s = ipv6Re.ReplaceAllStringFunc(s, maskIPv6)
-	s = ipv4Re.ReplaceAllStringFunc(s, maskIP)
-	s = dashedRe.ReplaceAllString(s, "[ip]")
+	s = quadRe.ReplaceAllStringFunc(s, maskQuad)
 	s = hostPath.ReplaceAllString(s, "$1$2")
 	s = hostRe.ReplaceAllStringFunc(s, func(host string) string {
 		if keepHost(host, known) {
@@ -85,10 +95,11 @@ func Private(s string, known Names) string {
 	})
 	s = bareHost.ReplaceAllStringFunc(s, func(match string) string {
 		parts := bareHost.FindStringSubmatch(match)
-		if keepHost(parts[2], known) {
+		verb, host, rest := parts[1]+parts[4], parts[2]+parts[5], parts[3]+parts[6]
+		if keepHost(host, known) {
 			return match
 		}
-		return parts[1] + " [host]" + parts[3]
+		return verb + " [host]" + rest
 	})
 	s = base64URL.ReplaceAllStringFunc(s, func(token string) string {
 		if strings.ContainsAny(token, "0123456789") && strings.ToLower(token) != token && !named(token, known) {
@@ -110,6 +121,7 @@ func Private(s string, known Names) string {
 func Template(s string, known Names) string {
 	s = pairRe.ReplaceAllString(printable(s), "")
 	s = Private(s, known)
+	s = timeRe.ReplaceAllString(s, "[time]")
 	s = durationRe.ReplaceAllString(s, "[duration]")
 	return numberRe.ReplaceAllStringFunc(s, func(match string) string {
 		digits := strings.TrimLeftFunc(match, func(r rune) bool { return !unicode.IsDigit(r) })
@@ -147,7 +159,7 @@ func address(raw string, known Names) string {
 	switch {
 	case isIP(host):
 		host = maskIP(host)
-	case dashedRe.MatchString(host), !keepHost(host, known):
+	case !keepHost(host, known):
 		host = "[host]"
 	}
 	if port := u.Port(); port != "" {
@@ -210,9 +222,28 @@ func maskIPv6(match string) string {
 	if isIP(inner) {
 		return maskIP(inner)
 	}
-	// Go prints "[addr]:port", but a bare "addr:" is followed by a colon.
-	if trimmed := strings.TrimSuffix(inner, ":"); trimmed != inner && isIP(trimmed) {
-		return maskIP(trimmed) + ":"
+	// cloudflared prints "addr:port" without brackets, and a colon may follow.
+	if i := strings.LastIndexByte(inner, ':'); i > 0 && isIP(inner[:i]) {
+		return maskIP(inner[:i]) + inner[i:]
+	}
+	// A time of day has two colons. Anything with more is some kind of address.
+	if strings.Count(inner, ":") > 2 || strings.Contains(inner, "::") {
+		return "[ip]"
+	}
+	return match
+}
+
+// maskQuad masks an IPv4 address in any spelling, also inside a name.
+func maskQuad(match string) string {
+	parts := strings.FieldsFunc(match, func(r rune) bool { return r == '.' || r == '-' || r == '_' })
+	for i := 0; i+4 <= len(parts); i++ {
+		short := true
+		for _, part := range parts[i : i+4] {
+			short = short && len(part) <= 3
+		}
+		if short {
+			return maskIP(match)
+		}
 	}
 	return match
 }

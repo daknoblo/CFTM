@@ -5,9 +5,11 @@ import (
 	"errors"
 	"io"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/daknoblo/CFTM/internal/scrub"
 )
@@ -45,7 +47,7 @@ Write plain, simple English for somebody who runs services at home or in a small
 Rules:
 - Do not state counts, percentages, dates or durations. The program shows them next to your text.
 - Use only hostnames, services, ports and versions that appear in the data.
-- Do not write links, web addresses or IP addresses. Do not suggest downloading or running scripts.
+- Do not write links, web addresses or IP addresses. Do not suggest downloading, deleting or uninstalling anything or running scripts.
 - "[loopback]", "[private-ip]", "[public-ip]", "[host]", "[id]" and "[text]" stand for values that were removed. Do not guess them.
 - log_recording says how much of the time was recorded. If it is little, do not conclude that a problem is over because it is not in the log.`
 
@@ -106,8 +108,13 @@ func Check(text string, facts Facts) (Result, error) {
 		} `json:"recommendations"`
 	}
 	text = strings.TrimSpace(text)
-	if fenced, ok := strings.CutPrefix(text, "```json"); ok {
-		text = strings.TrimSuffix(strings.TrimSpace(fenced), "```")
+	// Some models show their reasoning or wrap the object.
+	if strings.HasPrefix(text, "<think>") {
+		_, text, _ = strings.Cut(text, "</think>")
+		text = strings.TrimSpace(text)
+	}
+	if fenced, ok := strings.CutPrefix(text, "```"); ok {
+		text = strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(fenced, "json")), "```")
 	}
 	dec := json.NewDecoder(strings.NewReader(text))
 	dec.DisallowUnknownFields()
@@ -181,14 +188,32 @@ func clean(s string, limit int) string { return scrub.Printable(s, limit) }
 var (
 	numberRe  = regexp.MustCompile(`\d+(?:[.,]\d+)*`)
 	outputNum = regexp.MustCompile(`(^|[^A-Za-z0-9_])(\d+(?:[.,]\d+)*)`)
-	hostRe    = regexp.MustCompile(`(?i)\b(?:[a-z0-9_-]+\.)+[a-z]{2,}\b`)
-	ipRe      = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b|[0-9a-fA-F]*:[0-9a-fA-F:]*:[0-9a-fA-F:]*`)
-	schemeRe  = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://`)
-	scriptRe  = regexp.MustCompile(`(?i)\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b|\bbase64\b|\beval\b|\brm\s+-|\bcurl\b.*\||\bwget\b|\bpowershell\b|\btunnel\s+(?:delete|token|login)\b|<(?:script|img|a|iframe|svg)\b|javascript:`)
-	// localRe is the address of a service on the host itself.
-	localRe = regexp.MustCompile(`(?i)\bhttps?://(?:localhost|127\.0\.0\.1|\[loopback\]|\[private-ip\]|\[host\])(?::\d+)?`)
-	// fileSuffixes are endings of file and unit names, not of hosts.
-	fileSuffixes = []string{"yml", "yaml", "json", "conf", "cfg", "ini", "toml", "env", "log", "txt", "service", "socket", "timer", "sock", "db", "pem", "crt", "key", "md", "js", "exe", "sh"}
+	// commonNumbers are figures that are general knowledge and state nothing
+	// about this tunnel.
+	commonNumbers = regexp.MustCompile(`(?i)\bports? (?:22|53|80|443|7844)\b|\bHTTPS?/[123](?:\.[01])?\b|\bTLS (?:version )?1\.[0-3]\b|\bIPv[46]\b|` +
+		`\bHTTP (?:status |error |code |status code )?[1-5]\d\d\b|\b[45]\d\d (?:error|response|status|page)\b|\b0\.0\.0\.0\b|\b127\.0\.0\.1\b`)
+
+	addressRe = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*:/{1,3}[^\s"'<>` + "`" + `]*`)
+	// nameRe matches anything with dots between letters or digits of any script.
+	nameRe  = regexp.MustCompile(`[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)+`)
+	tldRe   = regexp.MustCompile(`^(?:[a-z]{2,}|xn--[a-z0-9-]+)$`)
+	colonRe = regexp.MustCompile(`[0-9a-fA-F]*:[0-9a-fA-F:.]*:[0-9a-fA-F:.]*`)
+	// evasiveRe finds addresses written so that a filter would miss them, phone
+	// numbers and mail addresses.
+	evasiveRe = regexp.MustCompile(`(?i)\S@\S|@\s|\[\.\]|\[dot\]|\(dot\)|\bhxxp|\b0x[0-9a-f]{6,}|\b\d{8,}\b|\+\d[\d\s().-]{6,}|//`)
+	scriptRe  = regexp.MustCompile(`(?i)<\(|\|\s*(?:sudo\s+)?(?:\S*/)?(?:(?:ba|z|da|k|fi)?sh|python\d?|perl|ruby|node|php|xargs)\b|` +
+		`\bbase64\b|\beval\b|\bpowershell\b|javascript:|<(?:script|img|a|iframe|svg)\b`)
+	// destructiveRe finds commands that delete, uninstall, reveal a credential or
+	// start something foreign. It cannot be complete: the page says that every
+	// step has to be checked.
+	destructiveRe = regexp.MustCompile(`(?i)\brm\s+-|\bmkfs|\bdd\s+if=|\bchmod\s+(?:-R\s+)?[0-7]*777\b|--privileged|\bprune\b|` +
+		`\bdown\b.*(?:\s-v\b|--volumes)|\bdocker\s+(?:run|pull|rm|rmi)\b|\bdocker\s+(?:volume|container|image)\s+rm\b|` +
+		`\bcloudflared\s+(?:tunnel\s+(?:\S+\s+)*(?:delete|token|login|cleanup)|service\s+uninstall|login)\b|` +
+		`\b(?:pip3?|npm|npx|gem|cargo)\s+(?:install|i|exec)\b`)
+	// fileSuffixes are endings of file and unit names that are no top-level domain.
+	fileSuffixes = []string{"yml", "yaml", "json", "conf", "cfg", "ini", "toml", "env", "log", "txt", "service", "socket", "timer", "sock", "db", "pem", "crt", "key"}
+	// settingPrefixes begin names of settings that look like hosts.
+	settingPrefixes = []string{"originRequest.", "net.core.", "net.ipv4.", "net.ipv6."}
 )
 
 func numbersIn(s string) map[string]bool {
@@ -207,7 +232,7 @@ func numbersIn(s string) map[string]bool {
 // not come from the data. Whether a figure is used in the right place cannot be
 // checked, which is why the evidence is always shown next to the text.
 func supported(s string, facts Facts, numbers map[string]bool) bool {
-	for _, m := range outputNum.FindAllStringSubmatch(s, -1) {
+	for _, m := range outputNum.FindAllStringSubmatch(commonNumbers.ReplaceAllString(s, " "), -1) {
 		if !numbers[strings.ReplaceAll(m[2], ",", "")] {
 			return false
 		}
@@ -215,45 +240,86 @@ func supported(s string, facts Facts, numbers map[string]bool) bool {
 	return harmless(s, facts)
 }
 
-// harmless rejects what somebody could be tricked into opening or running.
+// harmless rejects what somebody could be tricked into opening, contacting or
+// running.
 func harmless(s string, facts Facts) bool {
-	if schemeRe.MatchString(withoutKnownServices(s, facts)) || scriptRe.MatchString(s) {
+	if strings.ContainsFunc(s, unusual) || scriptRe.MatchString(s) || destructiveRe.MatchString(s) {
 		return false
 	}
-	for _, host := range hostRe.FindAllString(strings.ReplaceAll(s, "originRequest.", ""), -1) {
-		lower := strings.ToLower(host)
-		suffix := lower[strings.LastIndex(lower, ".")+1:]
-		if !containsName(strings.ToLower(facts.Payload), lower) && !slices.Contains(fileSuffixes, suffix) {
+	payload := strings.ToLower(facts.Payload)
+	// The values removed before sending stand for something local.
+	s = placeholderHosts.Replace(s)
+
+	ok := true
+	s = addressRe.ReplaceAllStringFunc(s, func(raw string) string {
+		u, err := url.Parse(strings.TrimRight(raw, ".,;:!?)"))
+		if err != nil || u.User != nil || u.Opaque != "" ||
+			!slices.Contains([]string{"http", "https", "tcp", "ssh", "rdp"}, u.Scheme) || !permittedHost(u.Hostname(), payload) {
+			ok = false
+		}
+		return " "
+	})
+	if !ok || evasiveRe.MatchString(s) {
+		return false
+	}
+	for _, name := range nameRe.FindAllString(s, -1) {
+		if !permittedName(name, payload) {
 			return false
 		}
 	}
-	for _, candidate := range ipRe.FindAllString(s, -1) {
-		if addr, err := netip.ParseAddr(candidate); err == nil && !addr.IsLoopback() {
+	for _, candidate := range colonRe.FindAllString(s, -1) {
+		addr, err := netip.ParseAddr(candidate)
+		if err == nil && !addr.IsLoopback() && !addr.IsUnspecified() || err != nil && strings.Count(candidate, ":") > 2 {
 			return false
 		}
 	}
 	return true
 }
 
-// withoutKnownServices removes the services from the data, which look like
-// addresses but were shown to the model.
-func withoutKnownServices(s string, facts Facts) string {
-	s = localRe.ReplaceAllString(s, "")
-	var payload wirePayload
-	if json.Unmarshal([]byte(facts.Payload), &payload) != nil {
-		return s
-	}
-	for _, r := range payload.Ingress {
-		if r.Service != "" {
-			s = strings.ReplaceAll(s, r.Service, "")
+var placeholderHosts = strings.NewReplacer("[loopback]", "localhost", "[private-ip]", "localhost", "[host]", "localhost")
+
+// unusual finds characters plain English does not need. Many of them look like a
+// letter or a dot.
+func unusual(r rune) bool {
+	return r > unicode.MaxASCII && !strings.ContainsRune("–—‘’“”…·•→×°äöüßéèáàóçñÄÖÜ", r)
+}
+
+func permittedName(name, payload string) bool {
+	for _, prefix := range settingPrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
 		}
 	}
-	for _, e := range payload.Evidence {
-		if e.Service != "" {
-			s = strings.ReplaceAll(s, e.Service, "")
-		}
+	lower := strings.ToLower(name)
+	last := lower[strings.LastIndex(lower, ".")+1:]
+	if strings.Trim(lower, "0123456789.") == "" {
+		// Four numbers are an address, fewer a version.
+		return strings.Count(lower, ".") < 3 || permittedHost(lower, payload)
 	}
-	return s
+	if !tldRe.MatchString(last) && isASCII(last) || slices.Contains(fileSuffixes, last) {
+		return true
+	}
+	return permittedHost(lower, payload)
+}
+
+func isASCII(s string) bool {
+	return !strings.ContainsFunc(s, func(r rune) bool { return r > unicode.MaxASCII })
+}
+
+// permittedHost accepts the machine itself, Cloudflare, and names from the data.
+func permittedHost(host, payload string) bool {
+	host = strings.ToLower(host)
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.IsLoopback() || addr.IsUnspecified()
+	}
+	switch {
+	case host == "":
+		return false
+	case host == "localhost", host == "host.docker.internal", host == "argotunnel.com", host == "cloudflare.com",
+		strings.HasSuffix(host, ".argotunnel.com"), strings.HasSuffix(host, ".cloudflare.com"):
+		return true
+	}
+	return containsName(payload, host)
 }
 
 // containsName looks for a whole host name: a longer one that merely ends or

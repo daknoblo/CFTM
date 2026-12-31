@@ -100,6 +100,8 @@ func TestAskFailures(t *testing.T) {
 		{"busy", answer(429, ``), ErrBusy, false, 0},
 		{"rejected", answer(400, `{"error":{"code":"content_filter"}}`), ErrRefused, false, 0},
 		{"gateway gave up", answer(504, ``), ErrUnavailable, true, 0},
+		{"server error", answer(500, ``), ErrUnavailable, true, 0},
+		{"proxy timeout", answer(524, ``), ErrUnavailable, true, 0},
 		{"connection lost", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, ErrUnavailable, true, 0},
 		{"not json", answer(200, `<html>`), ErrUnavailable, true, 0},
 		{"no output limit", answer(400, `{"error":{"message":"max_completion_tokens and max_tokens are unknown"}}`), ErrLimit, false, 0},
@@ -118,6 +120,16 @@ func TestAskFailures(t *testing.T) {
 				t.Errorf("tokens = %d, want %d", got.InputTokens+got.OutputTokens, tt.tokens)
 			}
 		})
+	}
+}
+
+func TestAskRepeatsOnlyWhatWasNotCharged(t *testing.T) {
+	for status, want := range map[int]int{429: maxAttempts, 500: 1, 502: 1, 503: 1} {
+		requests := 0
+		_, err := ask(t, func(w http.ResponseWriter, _ *http.Request) { requests++; w.WriteHeader(status) })
+		if err == nil || requests != want {
+			t.Errorf("status %d: %d requests (err %v), want %d", status, requests, err, want)
+		}
 	}
 }
 

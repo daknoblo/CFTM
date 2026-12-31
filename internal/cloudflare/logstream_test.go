@@ -1,7 +1,10 @@
 package cloudflare
 
 import (
+	"bufio"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -115,16 +118,33 @@ func TestLogStreamErrorsHideTheToken(t *testing.T) {
 	(&fakeedge.Edge{}).Register(mux, "acct")
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
-	c := New("acct", "api-token", WithBaseURL(srv.URL), WithHTTPClient(srv.Client()),
-		WithManagementURL("http://127.0.0.1:1/logs"), WithLogStreaming())
-
-	_, err := c.OpenLogStream(t.Context(), testTunnel, testConnector, "warn")
-	if err == nil {
-		t.Fatal("OpenLogStream() error = nil, want a refused connection")
+	// This one repeats the request line as its status.
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, secret := range []string{fakeedge.Token, "access_token", "api-token"} {
-		if strings.Contains(err.Error(), secret) {
-			t.Errorf("error %q contains %q", err, secret)
+	defer func() { _ = echo.Close() }()
+	go func() {
+		conn, err := echo.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		line, _ := bufio.NewReader(conn).ReadString('\n')
+		_, _ = io.WriteString(conn, "HTTP/1.1 "+strings.TrimPrefix(line, "GET ")+"\r\n")
+	}()
+
+	for _, address := range []string{"127.0.0.1:1", echo.Addr().String()} {
+		c := New("acct", "api-token", WithBaseURL(srv.URL), WithHTTPClient(srv.Client()),
+			WithManagementURL("http://"+address+"/logs"), WithLogStreaming())
+		_, err := c.OpenLogStream(t.Context(), testTunnel, testConnector, "warn")
+		if err == nil {
+			t.Fatal("OpenLogStream() error = nil, want a failed connection")
+		}
+		for _, secret := range []string{fakeedge.Token[:10], "access_token", "api-token"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("error %q contains %q", err, secret)
+			}
 		}
 	}
 }

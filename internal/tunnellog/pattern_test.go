@@ -153,6 +153,10 @@ func TestCoverageOf(t *testing.T) {
 			[]store.Connector{{ID: "a"}, {ID: "b", RunAt: at(70)}}, .9, []string{"70-80 "}},
 		{"replaced connector", []store.LogSession{session("old", 0, 50, "lost"), session("new", 50, 100, "")},
 			[]store.Connector{{ID: "new", RunAt: at(50)}}, 1, nil},
+		{"connector that is gone was never recorded", []store.LogSession{session("a", 0, 100, ""), session("b", 20, 20, "refused"), session("b", 60, 60, "gone")},
+			[]store.Connector{{ID: "a"}}, .6, []string{"20-60 refused"}},
+		{"not running after a pause", []store.LogSession{session("a", 0, 20, "pause"), session("a", 30, 30, "stopped")},
+			[]store.Connector{{ID: "a"}}, .2, []string{"20-30 pause", "30-100 stopped"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -168,5 +172,20 @@ func TestCoverageOf(t *testing.T) {
 				t.Errorf("gaps = %v, want %v", gaps, tt.gaps)
 			}
 		})
+	}
+}
+
+// Anybody in a private network can try ports.
+func TestBatchFoldsAPortScan(t *testing.T) {
+	b := NewBatch(testRules, 50)
+	for port := range 500 {
+		b.Add(cloudflare.LogLine{Level: "error", Event: "tcp", OriginService: "warp-routing",
+			Error: fmt.Sprintf("dial tcp 10.0.0.9:%d: connect: connection refused", 1000+port)}, time.Now())
+		b.Add(cloudflare.LogLine{Level: "warn", Event: "cloudflared", IngressRule: -1,
+			Message: fmt.Sprintf("Too many concurrent sessions being handled, rejecting udp proxy to 2a02:908:1:2:3:4:5:6:%d", 1000+port)}, time.Now())
+	}
+	got := b.Take()
+	if len(got) != 2 || got[0].Count != 500 || got[1].Count != 500 {
+		t.Errorf("patterns = %+v, want two with 500 lines each", got)
 	}
 }

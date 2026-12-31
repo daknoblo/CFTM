@@ -3,6 +3,7 @@ package tunnellog
 import (
 	"context"
 	"errors"
+	"hash/fnv"
 	"log/slog"
 	"math/rand/v2"
 	"slices"
@@ -14,6 +15,12 @@ import (
 	"github.com/daknoblo/CFTM/internal/cloudflare"
 	"github.com/daknoblo/CFTM/internal/store"
 )
+
+// metaAlive says when recording was last known to run.
+const metaAlive = "log_recorder_alive"
+
+// errGone ends the work for a connector that is no longer registered.
+var errGone = errors.New("connector disappeared")
 
 // MaxSession stays below the hour after which Cloudflare ends a log session.
 const MaxSession = 55 * time.Minute
@@ -30,8 +37,8 @@ const (
 // Reasons a session ended or could not start, as shown to the operator.
 const (
 	reasonPlanned    = "planned pause between two sessions"
-	reasonShutdown   = "CFTM was stopped"
-	reasonRestart    = "CFTM was restarted"
+	reasonNotRunning = "CFTM was not running or not recording"
+	reasonGone       = "the connector disappeared"
 	reasonTaken      = "another log viewer took over the session"
 	reasonBusy       = "another log viewer is using the only session cloudflared offers"
 	reasonLost       = "the connection was lost"
@@ -58,7 +65,8 @@ type Config struct {
 	// docs/tunnel-insights.md), which is why recording pauses by default.
 	Session, Pause time.Duration
 	// Tunnels limits recording to these tunnel names, lowercase. Empty means all.
-	Tunnels       []string
+	Tunnels []string
+	// RetentionDays is shown on the page. The collector does the pruning.
 	RetentionDays int
 	MaxPatterns   int
 }
@@ -166,23 +174,17 @@ func (r *Recorder) setStatus(t target, state, detail string, next time.Time) {
 
 // Run records until the context is canceled.
 func (r *Recorder) Run(ctx context.Context) {
-	if err := r.store.CloseOpenLogSessions(ctx, reasonRestart); err != nil {
-		r.log.Warn("closing old log sessions failed", "err", err)
-	}
+	r.markDowntime(ctx)
 
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	workers := map[target]context.CancelFunc{}
+	workers := map[target]context.CancelCauseFunc{}
 
 	ticker := time.NewTicker(r.timing.reconcile)
 	defer ticker.Stop()
-	var pruned time.Time
 	for {
-		if time.Since(pruned) > time.Hour {
-			pruned = time.Now()
-			if err := r.store.PruneLogs(ctx, pruned.AddDate(0, 0, -r.cfg.RetentionDays)); err != nil {
-				r.log.Warn("pruning tunnel logs failed", "err", err)
-			}
+		if err := r.store.SetMeta(ctx, metaAlive, "", time.Now()); err != nil && ctx.Err() == nil {
+			r.log.Warn("noting that logs are recorded failed", "err", err)
 		}
 
 		wanted, err := r.targets(ctx)
@@ -191,7 +193,7 @@ func (r *Recorder) Run(ctx context.Context) {
 		} else {
 			for t, cancel := range workers {
 				if !wanted[t] {
-					cancel()
+					cancel(errGone)
 					delete(workers, t)
 				}
 			}
@@ -199,13 +201,16 @@ func (r *Recorder) Run(ctx context.Context) {
 				if _, running := workers[t]; running {
 					continue
 				}
-				workerCtx, cancel := context.WithCancel(ctx)
+				workerCtx, cancel := context.WithCancelCause(ctx)
 				workers[t] = cancel
 				r.setStatus(t, StateStarting, "", time.Time{})
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
 					r.work(workerCtx, t)
+					if errors.Is(context.Cause(workerCtx), errGone) {
+						r.mark(ctx, t, time.Now(), reasonGone)
+					}
 					r.mu.Lock()
 					delete(r.status, t)
 					r.mu.Unlock()
@@ -216,11 +221,39 @@ func (r *Recorder) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			for _, cancel := range workers {
-				cancel()
+				cancel(nil)
 			}
 			return
 		case <-ticker.C:
 		}
+	}
+}
+
+// markDowntime notes when a previous process stopped recording, so the time since
+// is not taken for a planned pause.
+func (r *Recorder) markDowntime(ctx context.Context) {
+	if err := r.store.CloseOpenLogSessions(ctx, reasonNotRunning); err != nil {
+		r.log.Warn("closing old log sessions failed", "err", err)
+	}
+	_, alive, err := r.store.GetMeta(ctx, metaAlive)
+	if err != nil || alive.IsZero() {
+		return
+	}
+	targets, err := r.targets(ctx)
+	if err != nil {
+		return
+	}
+	for t := range targets {
+		r.mark(ctx, t, alive, reasonNotRunning)
+	}
+}
+
+// mark notes why a connector is not recorded from a moment on.
+func (r *Recorder) mark(ctx context.Context, t target, at time.Time, reason string) {
+	if _, err := r.store.StartLogSession(context.WithoutCancel(ctx), store.LogSession{
+		TunnelID: t.tunnelID, ConnectorID: t.connectorID, StartedAt: at, EndedAt: at, EndReason: reason,
+	}); err != nil {
+		r.log.Warn("noting a gap in the tunnel log failed", "tunnel", t.tunnelID, "err", err)
 	}
 }
 
@@ -266,6 +299,9 @@ func (r *Recorder) work(ctx context.Context, t target) {
 		}
 
 		state, wait := r.next(err, failures)
+		if err == nil {
+			wait = r.untilWindow(t.tunnelID, time.Now(), wait)
+		}
 		if state == StateWaiting {
 			failures++
 			r.log.Info("tunnel log recording interrupted", "tunnel", t.tunnelID, "reason", reason, "retryIn", wait.String())
@@ -275,6 +311,39 @@ func (r *Recorder) work(ctx context.Context, t target) {
 			return
 		}
 	}
+}
+
+// window returns the recording window of a tunnel around a moment. All connectors
+// of a tunnel share it: only what is recorded at the same time is complete.
+// Tunnels take turns, so the load is spread.
+func (r *Recorder) window(tunnelID string, at time.Time) (from, next time.Time) {
+	cycle := r.cfg.Session + r.cfg.Pause
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(tunnelID))
+	offset := time.Duration(h.Sum32()) * time.Millisecond % cycle
+	from = at.Add(-offset).Truncate(cycle).Add(offset)
+	return from, from.Add(cycle)
+}
+
+// untilWindow turns a planned pause into the time until the next window.
+func (r *Recorder) untilWindow(tunnelID string, now time.Time, pause time.Duration) time.Duration {
+	if r.cfg.Pause <= 0 {
+		return pause
+	}
+	_, next := r.window(tunnelID, now)
+	return next.Sub(now)
+}
+
+// length is how long a session started now lasts. Inside a window it ends with
+// the window, outside of one it is a full session that makes up for a lost one.
+func (r *Recorder) length(tunnelID string, now time.Time) time.Duration {
+	if r.cfg.Pause > 0 {
+		from, _ := r.window(tunnelID, now)
+		if left := from.Add(r.cfg.Session).Sub(now); left > r.cfg.Session/4 {
+			return left
+		}
+	}
+	return r.cfg.Session
 }
 
 // next decides how long to wait after a session.
@@ -333,6 +402,7 @@ func describe(err error) string {
 // session records one session. It returns nil if the session lasted as planned.
 func (r *Recorder) session(ctx context.Context, t target) (reason string, err error) {
 	if !r.mayOpen(time.Now()) {
+		r.mark(ctx, t, time.Now(), reasonBudget)
 		return reasonBudget, errOpens
 	}
 	stream, err := r.cf.OpenLogStream(ctx, t.tunnelID, t.connectorID, r.cfg.Level)
@@ -347,6 +417,9 @@ func (r *Recorder) session(ctx context.Context, t target) (reason string, err er
 	}
 	if err != nil {
 		r.log.Debug("opening tunnel log failed", "tunnel", t.tunnelID, "err", err)
+		if ctx.Err() == nil {
+			r.mark(ctx, t, time.Now(), describe(err))
+		}
 		return describe(err), err
 	}
 	defer stream.Close()
@@ -358,7 +431,8 @@ func (r *Recorder) session(ctx context.Context, t target) (reason string, err er
 	if record.ID, err = r.store.StartLogSession(saveCtx, record); err != nil {
 		return reasonFailed, err
 	}
-	r.setStatus(t, StateRecording, "", now.Add(r.cfg.Session))
+	length := r.length(t.tunnelID, now)
+	r.setStatus(t, StateRecording, "", now.Add(length))
 
 	batch := NewBatch(r.rules(ctx, t.tunnelID), r.cfg.MaxPatterns)
 	var mu sync.Mutex
@@ -408,7 +482,7 @@ func (r *Recorder) session(ctx context.Context, t target) (reason string, err er
 
 	flush := time.NewTicker(r.timing.flush)
 	defer flush.Stop()
-	planned := time.NewTimer(r.cfg.Session)
+	planned := time.NewTimer(length)
 	defer planned.Stop()
 	for {
 		select {
@@ -420,8 +494,12 @@ func (r *Recorder) session(ctx context.Context, t target) (reason string, err er
 			return reasonPlanned, nil
 		case <-ctx.Done():
 			finish()
-			save(reasonShutdown)
-			return reasonShutdown, ctx.Err()
+			reason := reasonNotRunning
+			if errors.Is(context.Cause(ctx), errGone) {
+				reason = reasonGone
+			}
+			save(reason)
+			return reason, ctx.Err()
 		case err := <-ended:
 			reason := describe(err)
 			if reason == reasonFailed || reason == reasonNoneOnline {

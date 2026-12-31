@@ -41,6 +41,10 @@ func TestGuardSendsOnlyListedCalls(t *testing.T) {
 		{"another account", nil, "GET", srv.URL + "/accounts/other/cfd_tunnel", "", false},
 		{"unlisted read", nil, "GET", srv.URL + "/user/tokens", "", false},
 		{"another host", nil, "GET", "http://127.0.0.1:1/accounts/acct/cfd_tunnel", "", false},
+		{"escaped path into the token", nil, "GET", srv.URL + "/accounts/acct/cfd_tunnel/" + testTunnel + "%2ftoken", "", false},
+		{"escaped dot segments", nil, "GET", srv.URL + "/accounts/acct/cfd_tunnel/..%2f..%2fother", "", false},
+		{"repeated key", nil, "POST", srv.URL + "/graphql", `{"query":"mutation { x }","query":"query { a }"}`, false},
+		{"key in another case", nil, "POST", srv.URL + "/graphql", `{"Query":"query { a }"}`, false},
 		{"dot segments", nil, "GET", srv.URL + "/accounts/acct/cfd_tunnel/../access", "", false},
 
 		{"log token while logs are off", nil, "POST", srv.URL + management, logsTokenBody, false},
@@ -75,6 +79,30 @@ func TestGuardSendsOnlyListedCalls(t *testing.T) {
 				t.Errorf("error = %v, want ErrCallNotAllowed", err)
 			}
 		})
+	}
+}
+
+func TestGuardRejectsHiddenIntentions(t *testing.T) {
+	var reached atomic.Int32
+	c := newTestClient(t, func(http.ResponseWriter, *http.Request) { reached.Add(1) })
+	target := c.baseURL + "/accounts/acct/cfd_tunnel"
+	for name, change := range map[string]func(*http.Request){
+		"method override": func(r *http.Request) { r.Header.Set("X-HTTP-Method-Override", "DELETE") },
+		"opaque address":  func(r *http.Request) { r.URL.Opaque = "//" + r.URL.Host + "/accounts/acct/tokens" },
+		"unreadable body": func(r *http.Request) { r.Body = io.NopCloser(strings.NewReader("x")) },
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		change(req)
+		if resp, err := c.httpClient.Do(req); err == nil {
+			_ = resp.Body.Close()
+			t.Errorf("%s: request was sent", name)
+		}
+	}
+	if got := reached.Load(); got != 0 {
+		t.Errorf("requests = %d, want 0", got)
 	}
 }
 

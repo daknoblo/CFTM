@@ -21,6 +21,9 @@ type Config struct {
 	PollInterval       time.Duration
 	ConfigRefreshEvery int
 	RetentionDays      int
+	// LogRetentionDays applies to recorded tunnel logs, also after recording was
+	// switched off. 0 keeps them.
+	LogRetentionDays int
 	// ExpectedCountries names the origins that are normal here, keyed
 	// lowercase, so only a genuinely new one is worth an event.
 	ExpectedCountries map[string]bool
@@ -331,6 +334,11 @@ func (c *Collector) prune(ctx context.Context, now time.Time) {
 	cutoff := now.AddDate(0, 0, -c.cfg.RetentionDays)
 	if err := c.store.Prune(ctx, cutoff); err != nil {
 		c.log.Warn("pruning old records failed", "err", err)
+	}
+	if c.cfg.LogRetentionDays > 0 {
+		if err := c.store.PruneLogs(ctx, now.AddDate(0, 0, -c.cfg.LogRetentionDays)); err != nil {
+			c.log.Warn("pruning tunnel logs failed", "err", err)
+		}
 	}
 }
 
