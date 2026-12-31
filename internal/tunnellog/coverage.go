@@ -1,6 +1,7 @@
 package tunnellog
 
 import (
+	"slices"
 	"sort"
 	"time"
 
@@ -90,6 +91,8 @@ func CoverageOf(sessions []store.LogSession, connectors []store.Connector, from,
 func explain(sessions []store.LogSession, gap Span) []Gap {
 	var out []Gap
 	current := Gap{Span: gap}
+	sessions = slices.Clone(sessions)
+	slices.SortStableFunc(sessions, func(a, b store.LogSession) int { return a.EndedAt.Compare(b.EndedAt) })
 	for _, s := range sessions {
 		switch {
 		case s.EndReason == "" || !s.EndedAt.Before(gap.To):

@@ -38,6 +38,7 @@ const (
 const (
 	reasonPlanned    = "planned pause between two sessions"
 	reasonNotRunning = "CFTM was not running or not recording"
+	reasonStarting   = "recording was about to start"
 	reasonGone       = "the connector disappeared"
 	reasonTaken      = "another log viewer took over the session"
 	reasonBusy       = "another log viewer is using the only session cloudflared offers"
@@ -282,6 +283,8 @@ func (r *Recorder) targets(ctx context.Context) (map[target]bool, error) {
 // work runs session after session for one connector.
 func (r *Recorder) work(ctx context.Context, t target) {
 	failures := 0
+	// From here on the connector is known to run, even if no slot is free for it.
+	r.mark(ctx, t, time.Now(), reasonStarting)
 	for {
 		select {
 		case r.slots <- struct{}{}:

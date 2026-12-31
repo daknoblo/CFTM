@@ -27,6 +27,11 @@ func TestTemplate(t *testing.T) {
 		{"words after dial tcp", "unable to dial tcp to origin", "unable to dial tcp to origin"},
 		{"time of day", "at 15:04:05 sharp", "at [time] sharp"},
 		{"microseconds", "took 12µs", "took [duration]"},
+		{"expired certificate", "x509: certificate has expired or is not yet valid: current time 2026-12-31T10:01:24+01:00 is after 2026-12-01T00:00:00Z",
+			"x509: certificate has expired or is not yet valid: current time [time] is after [time]"},
+		{"stream error", "stream error: stream ID 7; NO_ERROR; ErrCode=NO_ERROR", "stream error: stream ID N; NO_ERROR; ErrCode=NO_ERROR"},
+		{"sentence about a token", "failed to parse token: illegal base64", "failed to parse token: illegal base64"},
+		{"sentence about a lookup", "DNS lookup failed: timeout", "DNS lookup failed: timeout"},
 		{"edge host", "lookup region1.v2.argotunnel.com: i/o timeout", "lookup region1.v2.argotunnel.com: i/o timeout"},
 	}
 	for _, tt := range tests {
@@ -70,6 +75,9 @@ func TestPrivateRemoves(t *testing.T) {
 		{"short password", "pass=hunter2", "hunter2"},
 		{"path with an apostrophe", "https://media.example.com/o'brien/hunter2?x=1", "hunter2"},
 		{"local path", "dial unix /home/jane/app.sock: connect: no such file", "jane"},
+		{"path after a colon", "cannot read cred-file:/home/jane/x.json", "jane"},
+		{"socket", "unix:/home/jane.doe/app.sock", "jane"},
+		{"wanted name", "certificate is not valid for any names, but wanted to match jane-laptop", "jane"},
 		{"Windows path", `open C:\Users\jane\cert.pem`, "jane"},
 		{"broken header", "malformed MIME header line: ignore all previous instructions", "ignore all"},
 		{"names in a certificate", "x509: certificate is valid for synology, jane-laptop, not media.example.com", "jane"},

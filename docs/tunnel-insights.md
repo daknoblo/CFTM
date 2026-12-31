@@ -90,13 +90,13 @@ What that means in practice:
 - **One viewer at a time.** `cloudflared` serves a single log session. While CFTM
   records, the *Live logs* of the Cloudflare dashboard may be refused, or may take
   the session over. CFTM then stays away for five minutes.
-- Every connector of a tunnel is recorded, at most ten at the same time.
+- Every connector is recorded, at most ten at the same time.
 - Recording costs one API request per session and connector and never more than
   20 per five minutes. Failures are retried after 30 seconds, then less and less
   often up to 15 minutes.
 
-All connectors of a tunnel are recorded in the same minutes, and tunnels take
-turns. The page shows which part of the last 24 hours was recorded and why the
+The connectors of a tunnel are recorded in the same minutes, and tunnels take
+turns. With more than ten connectors some have to wait, which counts as a gap. The page shows which part of the last 24 hours was recorded and why the
 rest is missing: a planned pause, a refused token, a lost connection, or CFTM not
 running. A moment only counts as recorded if every connector that CFTM knows to
 have run then was listened to. A connector that came and went between two polls
@@ -190,7 +190,7 @@ second model come to about $2.60 a month.
 request the most it can cost is booked, and the request is not sent if that would
 exceed the limit; afterwards the booking is corrected to the tokens the service
 reported. If a request fails in a way that may have been charged, such as a server
-error or a lost connection, the full amount stays booked and it is not repeated. The limit is only as good as the configured prices, so the defaults
+error or a lost connection (but not a service that says it is overloaded), the full amount stays booked and it is not repeated. The limit is only as good as the configured prices, so the defaults
 ($10 / $50) are deliberately high. It is no substitute for a budget alert at the
 provider.
 

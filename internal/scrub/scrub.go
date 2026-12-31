@@ -28,12 +28,12 @@ var (
 	headerRe = regexp.MustCompile(`(?i)\b(?:proxy-)?(?:authorization|cookie|set-cookie|x-api-key|api-key|x-auth-[a-z-]+|cf-access-[a-z-]+|x-forwarded-[a-z-]+|cf-connecting-ip)\b["']?\s*[:=].*`)
 	bearerRe = regexp.MustCompile(`(?i)\b(bearer|basic|digest)\s+[A-Za-z0-9._~+/=-]{6,}`)
 	jwtRe    = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]*)*`)
-	secretRe = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|secret|passw(?:or)?d|pwd|pass|api[_-]?key)["']?\s*[=:]\s*|[a-z0-9_-]*(?:session|sid|signature|sig|auth|code|key)=)[^\s&"',;]+`)
+	secretRe = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|secret|passw(?:or)?d|pwd|pass|api[_-]?key)["']?\s*[=:]\s*|[a-z0-9_-]*(?:session|sid|signature|sig|auth|key)=)([^\s&"',;]+)`)
 	// Go repeats a broken header line without quoting it.
 	mimeRe = regexp.MustCompile(`(malformed MIME header[^:]*):.*`)
 	// A certificate names machines that are nobody's business.
-	certRe = regexp.MustCompile(`(certificate is valid for )[^:]*`)
-	pathRe = regexp.MustCompile(`(^|[\s(=\[])(?:~|\.{1,2})?/[^\s",;:)\]]+|\b[A-Za-z]:\\[^\s",;)]+`)
+	certRe = regexp.MustCompile(`(certificate is valid for )[^:]*|(wanted to match )\S+`)
+	pathRe = regexp.MustCompile(`(^|[\s(=:\[])(?:~|\.{1,2})?/[^\s/",;:)\]][^\s",;:)\]]*|\b[A-Za-z]:\\[^\s",;)]+`)
 
 	urlRe    = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"<>` + "`" + `]+`)
 	emailRe  = regexp.MustCompile(`[^\s@"'<>:;,()\[\]]+@[^\s@"'<>:;,()\[\]]+`)
@@ -55,6 +55,7 @@ var (
 	maskedRe = regexp.MustCompile(`^[a-z][a-z0-9+.-]*://\[(?:loopback|private-ip|public-ip|ip|host)\](?::\d+)?$`)
 
 	pairRe     = regexp.MustCompile(`\S+->`)
+	stampRe    = regexp.MustCompile(`\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\s?[+-]\d\d:?\d\d)?`)
 	timeRe     = regexp.MustCompile(`\b\d{1,2}:\d{2}:\d{2}\b`)
 	durationRe = regexp.MustCompile(`\b(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))+\b`)
 	numberRe   = regexp.MustCompile(`(^|[^\w:.\]-])\d+(?:\.\d+)*\b`)
@@ -69,7 +70,7 @@ const edgePort = "7844"
 func Private(s string, known Names) string {
 	s = strings.ReplaceAll(printable(s), "µs", "us")
 	s = mimeRe.ReplaceAllString(s, "$1")
-	s = certRe.ReplaceAllString(s, "${1}[host]")
+	s = certRe.ReplaceAllString(s, "${1}${2}[host]")
 	s = headerRe.ReplaceAllString(s, "[headers]")
 	s = bearerRe.ReplaceAllString(s, "$1 [secret]")
 	s = jwtRe.ReplaceAllString(s, "[secret]")
@@ -77,7 +78,14 @@ func Private(s string, known Names) string {
 		trimmed := strings.TrimRight(raw, ".,;:)'")
 		return address(trimmed, known) + raw[len(trimmed):]
 	})
-	s = secretRe.ReplaceAllString(s, "${1}[secret]")
+	s = secretRe.ReplaceAllStringFunc(s, func(match string) string {
+		parts := secretRe.FindStringSubmatch(match)
+		// "failed to parse token: illegal input" is a sentence, not a value.
+		if strings.Contains(parts[1], ":") && len(parts[2]) < 12 && !strings.ContainsAny(parts[2], "0123456789") {
+			return match
+		}
+		return parts[1] + "[secret]"
+	})
 	s = emailRe.ReplaceAllString(s, "[email]")
 	s = quotedRe.ReplaceAllStringFunc(s, func(quoted string) string { return quotedText(quoted, known) })
 	s = foreignRe.ReplaceAllString(s, "[text]")
@@ -96,7 +104,7 @@ func Private(s string, known Names) string {
 	s = bareHost.ReplaceAllStringFunc(s, func(match string) string {
 		parts := bareHost.FindStringSubmatch(match)
 		verb, host, rest := parts[1]+parts[4], parts[2]+parts[5], parts[3]+parts[6]
-		if keepHost(host, known) {
+		if keepHost(host, known) || host == "failed" {
 			return match
 		}
 		return verb + " [host]" + rest
@@ -119,7 +127,9 @@ func Private(s string, known Names) string {
 // Template additionally replaces what varies between two occurrences of the
 // same problem, so that both read equal and can be counted together.
 func Template(s string, known Names) string {
-	s = pairRe.ReplaceAllString(printable(s), "")
+	// A certificate error contains the current time.
+	s = stampRe.ReplaceAllString(printable(s), "[time]")
+	s = pairRe.ReplaceAllString(s, "")
 	s = Private(s, known)
 	s = timeRe.ReplaceAllString(s, "[time]")
 	s = durationRe.ReplaceAllString(s, "[duration]")

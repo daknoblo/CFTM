@@ -155,6 +155,8 @@ func TestCoverageOf(t *testing.T) {
 			[]store.Connector{{ID: "new", RunAt: at(50)}}, 1, nil},
 		{"connector that is gone was never recorded", []store.LogSession{session("a", 0, 100, ""), session("b", 20, 20, "refused"), session("b", 60, 60, "gone")},
 			[]store.Connector{{ID: "a"}}, .6, []string{"20-60 refused"}},
+		{"ends out of order", []store.LogSession{session("a", 0, 60, "pause"), session("b", 0, 40, "lost")},
+			[]store.Connector{{ID: "a"}, {ID: "b"}}, .4, []string{"40-60 lost", "60-100 pause"}},
 		{"not running after a pause", []store.LogSession{session("a", 0, 20, "pause"), session("a", 30, 30, "stopped")},
 			[]store.Connector{{ID: "a"}}, .2, []string{"20-30 pause", "30-100 stopped"}},
 	}

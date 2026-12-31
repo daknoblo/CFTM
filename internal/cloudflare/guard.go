@@ -113,7 +113,10 @@ func (g *guard) RoundTrip(req *http.Request) (*http.Response, error) {
 	checked := req.Clone(req.Context())
 	checked.Body, checked.GetBody, checked.ContentLength = nil, nil, 0
 	if len(body) > 0 {
-		checked.Body, checked.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
+		// net/http repeats a request on a fresh connection if an idle one has died.
+		checked.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+		checked.Body, _ = checked.GetBody()
+		checked.ContentLength = int64(len(body))
 	}
 	return g.next.RoundTrip(checked)
 }

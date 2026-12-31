@@ -191,29 +191,35 @@ var (
 	// commonNumbers are figures that are general knowledge and state nothing
 	// about this tunnel.
 	commonNumbers = regexp.MustCompile(`(?i)\bports? (?:22|53|80|443|7844)\b|\bHTTPS?/[123](?:\.[01])?\b|\bTLS (?:version )?1\.[0-3]\b|\bIPv[46]\b|` +
-		`\bHTTP (?:status |error |code |status code )?[1-5]\d\d\b|\b[45]\d\d (?:error|response|status|page)\b|\b0\.0\.0\.0\b|\b127\.0\.0\.1\b`)
+		`\bHTTP (?:status |error |code |status code )?[1-5]\d\d\b|\b(?:status|error|code|with|returns?|gets?|an?) (?:an? )?[45]\d\d\b|` +
+		`\b[45]\d\d (?:error|response|status|page|forbidden|unauthorized|not found|bad gateway)\b|\b0\.0\.0\.0\b|\b127\.0\.0\.1\b`)
 
 	addressRe = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*:/{1,3}[^\s"'<>` + "`" + `]*`)
 	// nameRe matches anything with dots between letters or digits of any script.
 	nameRe  = regexp.MustCompile(`[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)+`)
 	tldRe   = regexp.MustCompile(`^(?:[a-z]{2,}|xn--[a-z0-9-]+)$`)
 	colonRe = regexp.MustCompile(`[0-9a-fA-F]*:[0-9a-fA-F:.]*:[0-9a-fA-F:.]*`)
-	// evasiveRe finds addresses written so that a filter would miss them, phone
-	// numbers and mail addresses.
-	evasiveRe = regexp.MustCompile(`(?i)\S@\S|@\s|\[\.\]|\[dot\]|\(dot\)|\bhxxp|\b0x[0-9a-f]{6,}|\b\d{8,}\b|\+\d[\d\s().-]{6,}|//`)
+	// evasiveRe finds addresses written so that a filter would miss them, and
+	// phone numbers. Mail addresses fail because of their host.
+	evasiveRe = regexp.MustCompile(`(?i)\[\.\]|\[dot\]|\(dot\)|\bhxxp|\b0x[0-9a-f]{6,}|\b\d{8,}\b|\+\d[\d\s().-]{6,}|\b0\d{2,4}[\s/-]\d{3}|//`)
 	scriptRe  = regexp.MustCompile(`(?i)<\(|\|\s*(?:sudo\s+)?(?:\S*/)?(?:(?:ba|z|da|k|fi)?sh|python\d?|perl|ruby|node|php|xargs)\b|` +
 		`\bbase64\b|\beval\b|\bpowershell\b|javascript:|<(?:script|img|a|iframe|svg)\b`)
 	// destructiveRe finds commands that delete, uninstall, reveal a credential or
 	// start something foreign. It cannot be complete: the page says that every
 	// step has to be checked.
-	destructiveRe = regexp.MustCompile(`(?i)\brm\s+-|\bmkfs|\bdd\s+if=|\bchmod\s+(?:-R\s+)?[0-7]*777\b|--privileged|\bprune\b|` +
-		`\bdown\b.*(?:\s-v\b|--volumes)|\bdocker\s+(?:run|pull|rm|rmi)\b|\bdocker\s+(?:volume|container|image)\s+rm\b|` +
-		`\bcloudflared\s+(?:tunnel\s+(?:\S+\s+)*(?:delete|token|login|cleanup)|service\s+uninstall|login)\b|` +
+	destructiveRe = regexp.MustCompile(`(?i)\brm\s+(?:-|\S*/)|\bmkfs|\bdd\s+if=|\bchmod\s+(?:-R\s+)?[0-7]*777\b|--privileged|\bprune\b|` +
+		`\bdocker[ -]compose\s+(?:\S+\s+)*down\b[^.;]*\s(?:-v|--volumes)\b|\b(?:kubectl|helm)\s+(?:\S+\s+)*(?:delete|uninstall)\b|` +
+		`\bdelete (?:the |your |this )?(?:\S+ )?(?:tunnel|application|pod|database|volume)\b|\bdocker\s+(?:run|pull|rm|rmi)\b|\bdocker\s+(?:volume|container|image)\s+rm\b|` +
+		`\bcloudflared\s+(?:tunnel\s+(?:-\S+\s+)*(?:delete|token|login|cleanup)|service\s+uninstall|login)\b|` +
 		`\b(?:pip3?|npm|npx|gem|cargo)\s+(?:install|i|exec)\b`)
 	// fileSuffixes are endings of file and unit names that are no top-level domain.
-	fileSuffixes = []string{"yml", "yaml", "json", "conf", "cfg", "ini", "toml", "env", "log", "txt", "service", "socket", "timer", "sock", "db", "pem", "crt", "key"}
-	// settingPrefixes begin names of settings that look like hosts.
-	settingPrefixes = []string{"originRequest.", "net.core.", "net.ipv4.", "net.ipv6."}
+	fileSuffixes = []string{"yml", "yaml", "json", "conf", "cfg", "ini", "toml", "env", "log", "txt", "service", "socket", "timer", "sock", "db", "pem", "crt", "key", "php", "xml", "js"}
+	// settingRe matches names of settings that look like hosts.
+	settingRe = regexp.MustCompile(`^(?:net\.(?:core|ipv4|ipv6)\.[a-z0-9]+(?:_[a-z0-9]+)+|originRequest\.(?:access|caPool|connectTimeout|disableChunkedEncoding|` +
+		`http2Origin|httpHostHeader|keepAliveConnections|keepAliveTimeout|matchSNItoHost|noHappyEyeballs|noTLSVerify|originServerName|proxyType|tcpKeepAlive|tlsTimeout))$`)
+	// publicResolvers are what one compares a DNS answer with.
+	publicResolvers = []string{"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9"}
+	urlSeparators   = strings.NewReplacer("/", " ", "?", " ", "&", " ", "=", " ", "#", " ", "%", " ")
 )
 
 func numbersIn(s string) map[string]bool {
@@ -243,6 +249,8 @@ func supported(s string, facts Facts, numbers map[string]bool) bool {
 // harmless rejects what somebody could be tricked into opening, contacting or
 // running.
 func harmless(s string, facts Facts) bool {
+	// The one image that belongs here.
+	s = strings.ReplaceAll(s, "docker pull cloudflare/cloudflared", " ")
 	if strings.ContainsFunc(s, unusual) || scriptRe.MatchString(s) || destructiveRe.MatchString(s) {
 		return false
 	}
@@ -253,11 +261,19 @@ func harmless(s string, facts Facts) bool {
 	ok := true
 	s = addressRe.ReplaceAllStringFunc(s, func(raw string) string {
 		u, err := url.Parse(strings.TrimRight(raw, ".,;:!?)"))
+		if err == nil && u.Host == "" && (u.Scheme == "unix" || u.Scheme == "unix+tls") {
+			return " " + urlSeparators.Replace(u.Path)
+		}
+		if strings.ContainsAny(strings.TrimRight(raw, ".,;:!?)"), ";$|`{}\\") {
+			ok = false
+		}
 		if err != nil || u.User != nil || u.Opaque != "" ||
 			!slices.Contains([]string{"http", "https", "tcp", "ssh", "rdp"}, u.Scheme) || !permittedHost(u.Hostname(), payload) {
 			ok = false
+			return " "
 		}
-		return " "
+		// What follows the host may name another one.
+		return " " + urlSeparators.Replace(u.Path+" "+u.RawQuery+" "+u.Fragment)
 	})
 	if !ok || evasiveRe.MatchString(s) {
 		return false
@@ -285,10 +301,8 @@ func unusual(r rune) bool {
 }
 
 func permittedName(name, payload string) bool {
-	for _, prefix := range settingPrefixes {
-		if strings.HasPrefix(name, prefix) {
-			return true
-		}
+	if settingRe.MatchString(name) || name == "settings.py" {
+		return true
 	}
 	lower := strings.ToLower(name)
 	last := lower[strings.LastIndex(lower, ".")+1:]
@@ -310,12 +324,12 @@ func isASCII(s string) bool {
 func permittedHost(host, payload string) bool {
 	host = strings.ToLower(host)
 	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr.IsLoopback() || addr.IsUnspecified()
+		return addr.IsLoopback() || addr.IsUnspecified() || slices.Contains(publicResolvers, host)
 	}
 	switch {
 	case host == "":
 		return false
-	case host == "localhost", host == "host.docker.internal", host == "argotunnel.com", host == "cloudflare.com",
+	case host == "localhost", host == "host.docker.internal", host == "gateway.docker.internal", host == "host.containers.internal", host == "argotunnel.com", host == "cloudflare.com",
 		strings.HasSuffix(host, ".argotunnel.com"), strings.HasSuffix(host, ".cloudflare.com"):
 		return true
 	}

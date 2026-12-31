@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -103,7 +104,7 @@ func (f *fixture) sessions(t *testing.T) []store.LogSession {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return got
+	return slices.DeleteFunc(got, func(s store.LogSession) bool { return s.EndReason == reasonStarting })
 }
 
 func (f *fixture) state() string {

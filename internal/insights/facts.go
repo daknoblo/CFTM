@@ -319,6 +319,12 @@ func stamp(t time.Time) string {
 // aliasesFor numbers the names of a tunnel, longest first so that a name inside
 // another one is not replaced on its own.
 func aliasesFor(in Input) []alias {
+	// A placeholder must not be the real name of something else.
+	taken := map[string]bool{strings.ToLower(in.Tunnel.Name): true}
+	for _, r := range in.Ingress {
+		taken[strings.ToLower(r.Hostname)] = true
+		taken[strings.ToLower(serviceHost(r.Service))] = true
+	}
 	seen := map[string]bool{}
 	var out []alias
 	number := map[string]int{}
@@ -329,6 +335,9 @@ func aliasesFor(in Input) []alias {
 		}
 		seen[name] = true
 		number[kind]++
+		for taken[fmt.Sprintf("%s-%d", kind, number[kind])] {
+			number[kind]++
+		}
 		out = append(out, alias{name, fmt.Sprintf("%s-%d", kind, number[kind]),
 			regexp.MustCompile(`(?i)(^|[^a-z0-9.-])` + regexp.QuoteMeta(name) + `($|[^a-z0-9-])`)})
 	}

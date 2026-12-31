@@ -100,6 +100,7 @@ func TestAskFailures(t *testing.T) {
 		{"busy", answer(429, ``), ErrBusy, false, 0},
 		{"rejected", answer(400, `{"error":{"code":"content_filter"}}`), ErrRefused, false, 0},
 		{"gateway gave up", answer(504, ``), ErrUnavailable, true, 0},
+		{"overloaded", answer(503, ``), ErrBusy, false, 0},
 		{"server error", answer(500, ``), ErrUnavailable, true, 0},
 		{"proxy timeout", answer(524, ``), ErrUnavailable, true, 0},
 		{"connection lost", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, ErrUnavailable, true, 0},

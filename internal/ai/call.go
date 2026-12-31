@@ -76,6 +76,9 @@ func (c *call) ask(ctx context.Context, q Question) (Answer, error) {
 		c.log.WarnContext(ctx, "AI request refused", "model", c.model, "status", status, "code", errorCode(body))
 		reason := ErrUnavailable
 		switch {
+		case status == http.StatusServiceUnavailable || status == 529:
+			// Turned away for lack of capacity, before any work was done.
+			reason = ErrBusy
 		case status >= 500 || status == http.StatusRequestTimeout:
 			// The model may have finished behind a gateway that gave up.
 			reason = errors.Join(ErrUnavailable, ErrMaybeBilled)
