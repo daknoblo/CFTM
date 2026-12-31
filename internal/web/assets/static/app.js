@@ -27,6 +27,50 @@
     });
   }
 
+  function shortTime(time) {
+    var clock = { hour: "2-digit", minute: "2-digit" };
+    if (time.toDateString() === new Date().toDateString()) {
+      return time.toLocaleTimeString(undefined, clock);
+    }
+    return time.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  }
+
+  // Sorts the rows of all lists in a scope. The folded list keeps its length, so
+  // the top rows are always the visible ones.
+  function wireSorting(scope) {
+    var lists = Array.from(scope.querySelectorAll("[data-sort-list]"));
+    var sizes = lists.map(function (list) { return list.children.length; });
+    var heads = scope.querySelectorAll("[data-sort-key]");
+    heads.forEach(function (head) {
+      var key = head.getAttribute("data-sort-key");
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "sort-button";
+      button.textContent = head.textContent;
+      head.replaceChildren(button);
+      button.addEventListener("click", function () {
+        var numeric = key === "count" || key === "last";
+        var before = button.getAttribute("data-order");
+        var order = before ? (before === "asc" ? "desc" : "asc") : (numeric ? "desc" : "asc");
+        heads.forEach(function (other) {
+          other.firstElementChild.removeAttribute("data-order");
+          other.firstElementChild.removeAttribute("aria-label");
+        });
+        button.setAttribute("data-order", order);
+        button.setAttribute("aria-label", head.textContent + ", sorted " + (order === "asc" ? "ascending" : "descending"));
+        var rows = lists.reduce(function (all, list) { return all.concat(Array.from(list.children)); }, []);
+        rows.sort(function (a, b) {
+          var x = a.getAttribute("data-" + key), y = b.getAttribute("data-" + key);
+          var result = numeric ? Number(x) - Number(y) : x.localeCompare(y);
+          return order === "asc" ? result : -result;
+        });
+        lists.forEach(function (list, i) {
+          list.append.apply(list, rows.splice(0, sizes[i]));
+        });
+      });
+    });
+  }
+
   // Render timestamps in the visitor's locale; the server emits RFC 3339.
   function localizeTimes(root) {
     root.querySelectorAll("time[datetime]").forEach(function (el) {
@@ -34,7 +78,8 @@
       if (isNaN(parsed.getTime())) {
         return;
       }
-      el.textContent = parsed.toLocaleString();
+      el.textContent = el.hasAttribute("data-short") ? shortTime(parsed) : parsed.toLocaleString();
+      el.title = parsed.toLocaleString();
     });
   }
 
@@ -102,6 +147,7 @@
   function init(root) {
     root.querySelectorAll("[data-filter-scope]").forEach(wireTableFilter);
     root.querySelectorAll("[data-quality-chart]").forEach(wireQualityChart);
+    root.querySelectorAll("[data-sort-scope]").forEach(wireSorting);
     localizeTimes(root);
   }
 
@@ -118,6 +164,8 @@
   // htmx swaps replace whole fragments, so re-apply to the new content.
   document.body.addEventListener("htmx:afterSwap", function (event) {
     init(event.target);
+    // The answer may have replaced a second place as well.
+    localizeTimes(document);
   });
 
   ["htmx:responseError", "htmx:sendError", "htmx:timeout"].forEach(function (name) {

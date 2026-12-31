@@ -497,7 +497,7 @@ func plural(n int, unit string) string {
 	if n == 1 {
 		return fmt.Sprintf("1 %s", unit)
 	}
-	return fmt.Sprintf("%d %ss", n, unit)
+	return fmt.Sprintf("%s %ss", FormatCount(n), unit)
 }
 
 // FormatPercent renders an availability figure, or a dash when unobserved.

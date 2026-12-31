@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -43,8 +42,8 @@ const (
 	formatNone
 )
 
-// ask adapts the request to what the model accepts. A refused request costs
-// nothing, so trying is fine.
+// ask adapts the request to what the model accepts. Trying is fine,
+// because a refused request never reaches the model.
 func (c *call) ask(ctx context.Context, q Question) (Answer, error) {
 	operation, format, limitName := chatPath, formatSchema, "max_completion_tokens"
 	for {
@@ -75,20 +74,14 @@ func (c *call) ask(ctx context.Context, q Question) (Answer, error) {
 
 		c.log.WarnContext(ctx, "AI request refused", "model", c.model, "status", status, "code", errorCode(body))
 		reason := ErrUnavailable
-		switch {
-		case status == http.StatusServiceUnavailable || status == 529:
-			// Turned away for lack of capacity, before any work was done.
+		switch status {
+		case http.StatusTooManyRequests, http.StatusServiceUnavailable, 529:
 			reason = ErrBusy
-		case status >= 500 || status == http.StatusRequestTimeout:
-			// The model may have finished behind a gateway that gave up.
-			reason = errors.Join(ErrUnavailable, ErrMaybeBilled)
-		case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		case http.StatusUnauthorized, http.StatusForbidden:
 			reason = ErrDenied
-		case status == http.StatusNotFound:
+		case http.StatusNotFound:
 			reason = ErrModel
-		case status == http.StatusTooManyRequests:
-			reason = ErrBusy
-		case status == http.StatusBadRequest || status == http.StatusUnprocessableEntity:
+		case http.StatusBadRequest, http.StatusUnprocessableEntity:
 			reason = ErrRefused
 		}
 		return Answer{Model: c.model}, fmt.Errorf("%w (HTTP %d)", reason, status)
@@ -139,7 +132,7 @@ func (c *call) body(operation string, q Question, format int, limitName string) 
 }
 
 // send repeats a request the service turned away before working on it. Any other
-// failure may have been charged, so it is not repeated.
+// failure may come after the work was done, so it is not repeated.
 func (c *call) send(ctx context.Context, operation string, body any) (int, []byte, error) {
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -180,12 +173,12 @@ func (c *call) post(ctx context.Context, operation string, data []byte) (int, ht
 	if err != nil {
 		// The transport error names the address, which is of no use on the page.
 		c.log.WarnContext(ctx, "AI request failed", "model", c.model, "timeout", ctx.Err() != nil)
-		return 0, nil, nil, errors.Join(ErrUnavailable, ErrMaybeBilled)
+		return 0, nil, nil, ErrUnavailable
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswerBytes+1))
 	if err != nil || len(body) > maxAnswerBytes {
-		return 0, nil, nil, errors.Join(ErrUnavailable, ErrMaybeBilled)
+		return 0, nil, nil, ErrUnavailable
 	}
 	return resp.StatusCode, resp.Header, body, nil
 }
@@ -230,11 +223,10 @@ func (c *call) read(operation string, body []byte) (Answer, error) {
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(body, &wire); err != nil {
-		return out, errors.Join(ErrUnavailable, ErrMaybeBilled)
+		return out, ErrUnavailable
 	}
 	if u := wire.Usage; u != nil {
 		out.InputTokens, out.OutputTokens = u.PromptTokens+u.InputTokens, u.CompletionTokens+u.OutputTokens
-		out.Metered = out.InputTokens > 0 && out.OutputTokens >= 0
 	}
 
 	var text strings.Builder

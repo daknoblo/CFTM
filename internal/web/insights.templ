@@ -7,7 +7,7 @@ import (
 
 templ InsightsPageView(l Layout, p InsightsPage) {
 	@Page(l) {
-		@pageHeading("Insights", "What the logs and checks of every tunnel come down to, most urgent first")
+		@pageHeading("Insights", "What needs attention, most urgent tunnel first")
 		if p.Forbidden {
 			@logPermissionMissing(p.TokenName)
 		}
@@ -18,78 +18,38 @@ templ InsightsPageView(l Layout, p InsightsPage) {
 			</div>
 		}
 		@aiState(p.AI)
-		<ul class="space-y-4">
+		if p.LimitReached {
+			<div class="alert-warn mb-6">
+				The limit of { fmt.Sprintf("%d", p.MaxPerDay) } assessments per day is reached. More are possible after midnight UTC, or
+				with a higher <span class="mono">CFTM_AI_MAX_PER_DAY</span>.
+			</div>
+		}
+		<ul class="space-y-3">
 			for _, t := range p.Tunnels {
-				<li class="card">
-					<div class="flex flex-wrap items-center gap-2">
-						<span class={ StatusDotClass(t.Status) }></span>
-						<a href={ templ.SafeURL("/tunnels/" + url.PathEscape(t.ID) + "#insights") } class="min-w-0 break-words text-base font-semibold text-slate-100 underline decoration-slate-600 underline-offset-2 hover:text-indigo-300">{ t.Name }</a>
-						<span class={ UrgencyBadgeClass(t.Urgency) }>{ UrgencyLabel(t.Urgency) }</span>
-					</div>
-					if len(t.Problems) > 0 {
-						<ul class="mt-3 space-y-2 text-sm text-slate-300">
-							for _, problem := range t.Problems {
-								<li class="flex items-start gap-2">
-									<span class={ BadgeClass(problem.Urgency), "shrink-0" }>{ problem.Urgency }</span>
-									<span class="min-w-0 flex-1 break-words">
-										{ problem.Text }
-										<span class="ml-1 text-xs text-slate-500">{ problem.Source }</span>
-									</span>
-								</li>
-							}
-						</ul>
-						if t.More > 0 {
-							<p class="mt-2 text-xs text-slate-500">{ fmt.Sprintf("and %d more", t.More) }</p>
-						}
-					}
-					<div class="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500">
-						if p.LogsOn {
-							if t.Covered {
-								<span>{ FormatCount(t.Errors) } log messages in 24 hours</span>
-								<span>{ FormatShare(t.Percent) } of the time recorded</span>
-								if t.Silent > 0 {
-									<span>{ FormatShare(t.Silent) } silent, unconfirmed</span>
-								}
-							} else {
-								<span>Logs not recorded</span>
-							}
-						}
-						if p.AI.Enabled {
-							<span class="inline-flex gap-1">
-								Assessed
-								@timestamp(FormatTime(t.Assessed), "never")
-							</span>
-						}
-					</div>
-				</li>
+				@insightTunnelRow(p, t)
 			}
 		</ul>
 		if len(p.Tunnels) == 0 {
 			<div class="alert-info">No tunnels found yet.</div>
 		}
 		if p.AI.Enabled {
-			<div class="card mt-6">
-				<h2 class="mb-3 text-sm font-semibold uppercase tracking-wide text-slate-400">Model</h2>
-				<dl class="grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2 lg:grid-cols-4">
+			<details class="card mt-6 text-sm">
+				<summary class="fold">Details: model and schedule</summary>
+				<dl class="mt-4 grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-3">
 					@factWide("Service", p.AI.Destination)
 					@factWide("Model", p.AI.Model)
 					<div>
-						<dt class="text-xs uppercase tracking-wide text-slate-500">Schedule</dt>
+						<dt class="text-xs uppercase tracking-wide text-slate-400">Assessed</dt>
 						<dd class="text-slate-200">
 							if p.Interval > 0 {
-								every { FormatSpan(p.Interval) }, if there is new data
+								every { FormatSpan(p.Interval) }, if there is something new
 							} else {
-								off, only by button
+								only by hand
 							}
 						</dd>
 					</div>
-					<div>
-						<dt class="text-xs uppercase tracking-wide text-slate-500">Cost this month</dt>
-						<dd class="text-slate-200">{ p.Spent } of at most { p.Limit }</dd>
-					</div>
 				</dl>
-				<p class="mt-4 text-xs text-slate-500">
-					The amounts follow the configured token prices and are an upper bound, not a bill.
+				<p class="mt-4 text-xs text-slate-400">
 					if p.Names {
 						Host and service names are sent.
 					} else {
@@ -98,7 +58,7 @@ templ InsightsPageView(l Layout, p InsightsPage) {
 				</p>
 				if len(p.Models) > 0 {
 					<details class="mt-3 text-xs text-slate-400">
-						<summary class="cursor-pointer">Models that can be set in CFTM_AI_MODEL ({ fmt.Sprintf("%d", len(p.Models)) })</summary>
+						<summary class="fold">Models that can be set in CFTM_AI_MODEL ({ fmt.Sprintf("%d", len(p.Models)) })</summary>
 						<ul class="mono mt-2 space-y-1">
 							for _, m := range p.Models {
 								<li class="break-all">{ m }</li>
@@ -107,12 +67,54 @@ templ InsightsPageView(l Layout, p InsightsPage) {
 					</details>
 				}
 				<details class="mt-3 text-xs text-slate-400">
-					<summary class="cursor-pointer">Instructions sent with every request</summary>
+					<summary class="fold">Instructions sent with every request</summary>
 					<pre class="payload">{ p.Instructions }</pre>
 				</details>
-			</div>
+			</details>
 		}
 	}
+}
+
+templ insightTunnelRow(p InsightsPage, t InsightTunnel) {
+	<li class="card flex items-start gap-4 !py-4">
+		<span class={ lightClass(t.State.Level) } aria-hidden="true"></span>
+		<div class="min-w-0 flex-1">
+			<p class="flex flex-wrap items-baseline gap-x-3">
+				<a href={ templ.SafeURL("/tunnels/" + url.PathEscape(t.ID) + "#insights") } class="min-w-0 break-words text-base font-semibold text-slate-100 underline decoration-slate-600 underline-offset-2 hover:text-indigo-300">{ t.Name }</a>
+				<span class="text-sm text-slate-300">{ LevelLabel(t.State.Level) }</span>
+			</p>
+			<p class="mt-0.5 break-words text-sm text-slate-300">
+				if len(t.State.Points) > 0 {
+					{ t.State.Points[0].Text }
+				} else {
+					{ t.State.Sentence }
+				}
+			</p>
+			<p class="mt-1 flex flex-wrap gap-x-3 text-xs text-slate-400">
+				if t.State.Recommendations > 0 {
+					<span>{ plural(t.State.Recommendations, "recommendation") }</span>
+				}
+				if t.State.Findings > 0 {
+					<span>{ plural(t.State.Findings, "finding") }</span>
+				}
+				if p.LogsOn && t.Covered {
+					<span>{ plural(t.Messages, "log message") } in 24 h</span>
+				}
+				if p.LogsOn && !t.Covered {
+					<span>logs not recorded</span>
+				}
+				if t.Missing > 0 {
+					<span class="text-amber-300">{ FormatSpan(t.Missing) } of the log missing</span>
+				}
+				if p.AI.Enabled && !t.Assessed.IsZero() {
+					<span>
+						assessed{ " " }
+						@shortTime(FormatTime(t.Assessed), "")
+					</span>
+				}
+			</p>
+		</div>
+	</li>
 }
 
 templ logPermissionMissing(token string) {
@@ -132,7 +134,7 @@ templ aiState(ai InsightAI) {
 	if !ai.Enabled {
 		<div class="alert-info mb-6">
 			AI assessments are off. Set <span class="mono">CFTM_AI_ENABLED=true</span> and a model to get
-			recommendations. Log patterns are shown either way.
+			recommendations. Log messages are shown either way.
 		</div>
 	} else if !ai.Ready {
 		<div class="alert-warn mb-6">
@@ -143,79 +145,91 @@ templ aiState(ai InsightAI) {
 }
 
 templ TunnelInsights(in Insights) {
-	<section id="insights" class="card mb-6" aria-label="Insights">
-		<h2 class="mb-3 text-sm font-semibold uppercase tracking-wide text-slate-400">Insights</h2>
+	<section id="insights" class="card mb-6" aria-labelledby="insights-title">
+		<h2 id="insights-title" class="mb-3 text-sm font-semibold uppercase tracking-wide text-slate-400">Insights</h2>
 		if in.Logs.Forbidden {
 			@logPermissionMissing(in.Logs.TokenName)
 		}
 		if in.AI.Enabled && !in.AI.Ready {
 			@aiState(in.AI)
 		}
-		@InsightStatusBar(in.Status)
-		if in.Failed != nil {
-			<div class="alert-error mb-4">
-				The assessment of{ " " }
-				@timestamp(FormatTime(in.Failed.CreatedAt), "—")
-				{ " " }failed: { in.Failed.Error }
+		<div class="flex items-start gap-4">
+			<span class={ lightClass(in.State.Level) } aria-hidden="true"></span>
+			<div class="min-w-0 flex-1">
+				<h3 class="text-lg font-semibold leading-7 text-slate-100">{ LevelLabel(in.State.Level) }</h3>
+				<p class="break-words text-sm text-slate-200">{ in.State.Sentence }</p>
+				if in.State.Later != "" {
+					<p class="mt-1 break-words text-sm text-amber-200">CFTM also sees: { in.State.Later }.</p>
+				}
+				@insightMeta(in)
+				@InsightStatusBar(in.Status)
 			</div>
+		</div>
+		if in.Failed != nil {
+			<p class="alert-warn mt-4">
+				The assessment of{ " " }
+				@shortTime(FormatTime(in.Failed.CreatedAt), "—")
+				{ " " }failed: { in.Failed.Error }.
+				if !in.Schedule.Next.IsZero() {
+					CFTM tries again from{ " " }
+					@shortTime(FormatTime(in.Schedule.Next), "")
+					{ " " }on.
+				}
+			</p>
 		}
 		if in.Latest != nil {
-			@insightRun(in.TunnelID, *in.Latest, true)
-		} else if in.AI.Enabled && in.AI.Ready {
-			<p class="mb-4 text-sm text-slate-400">No assessment yet.</p>
+			if len(in.Latest.Recommendations) > 0 {
+				@recommendations(in.TunnelID, in.Latest.Recommendations, true)
+			} else {
+				<p class="mt-5 rounded-lg border border-slate-800 bg-slate-950/40 px-4 py-3 text-sm text-slate-300">
+					if in.State.Level == LevelOK && in.Latest.Discarded == 0 {
+						Nothing to do. Enjoy the quiet.
+					} else {
+						No open recommendation.
+					}
+				</p>
+			}
 		}
 		if len(in.Muted) > 0 {
-			<h3 class="mb-2 mt-6 text-xs font-semibold uppercase tracking-wide text-slate-500">
-				Muted recommendations ({ fmt.Sprintf("%d", len(in.Muted)) })
-			</h3>
-			<ul class="space-y-2">
-				for _, f := range in.Muted {
-					<li class="flex flex-wrap items-start gap-x-3 gap-y-1 text-sm text-slate-500">
-						<span class="min-w-0 flex-1 basis-60 break-words">
-							if f.Hostname != "" {
-								<span class="mono mr-1">{ f.Hostname }</span>
-							}
-							{ f.Message }
-						</span>
-						<span class="inline-flex shrink-0 items-center gap-1 text-xs">
-							muted
-							@timestamp(FormatTime(f.MutedAt), "—")
-						</span>
-						@findingButton("/findings/restore", in.TunnelID, f, "Restore")
-					</li>
-				}
-			</ul>
+			@mutedRecommendations(in)
+		}
+		if in.Logs.Enabled && in.Logs.Covered {
+			@logMessages(in.TunnelID, in.Logs)
+		}
+		@insightDetails(in)
+	</section>
+}
+
+templ insightMeta(in Insights) {
+	<p class="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-slate-400">
+		if in.Latest != nil {
+			<span>{ plural(in.State.Recommendations, "open recommendation") }</span>
+			<span>
+				assessed{ " " }
+				@shortTime(FormatTime(in.Latest.CreatedAt), "—")
+				{ " " }{ triggerLabel(in.Latest.Trigger) }
+			</span>
+		}
+		if in.State.Findings > 0 {
+			<span>{ plural(in.State.Findings, "finding") } listed above</span>
 		}
 		if in.Logs.Enabled {
-			@logRecording(in.Logs)
-		}
-		if in.AI.Enabled {
-			<div class="mt-6 space-y-2 border-t border-slate-800 pt-4 text-xs text-slate-400">
-				if in.Preview != "" {
-					<details>
-						<summary class="cursor-pointer">What would be sent to { in.AI.Destination } now</summary>
-						<p class="mt-2">
-							Addresses, mail addresses, tokens, cookies, headers, paths, queries and identifiers were
-							removed. An assessment of this costs at most { in.PreviewCost }.
-						</p>
-						<pre class="payload">{ in.Preview }</pre>
-					</details>
+			if !in.Logs.Covered {
+				<span>logs are not recorded (CFTM_LOGS_TUNNELS)</span>
+			} else if !in.Logs.Forbidden {
+				<span>{ listensText(in.Logs) }</span>
+				if in.Logs.Collecting && !in.Logs.Since.IsZero() {
+					<span>
+						collecting since{ " " }
+						@shortTime(FormatTime(in.Logs.Since), "")
+					</span>
 				}
-				if len(in.Older) > 0 {
-					<details>
-						<summary class="cursor-pointer">Earlier assessments ({ fmt.Sprintf("%d", len(in.Older)) })</summary>
-						<div class="mt-3 space-y-6">
-							for _, run := range in.Older {
-								<div class="border-l-2 border-slate-800 pl-3">
-									@insightRun(in.TunnelID, run, false)
-								</div>
-							}
-						</div>
-					</details>
+				if in.Logs.Missing > 0 {
+					<span class="text-amber-300">{ FormatSpan(in.Logs.Missing) } of the last 24 h missing</span>
 				}
-			</div>
+			}
 		}
-	</section>
+	</p>
 }
 
 // InsightStatusBar polls on its own. The server answers with a reload as soon as
@@ -226,214 +240,404 @@ templ InsightStatusBar(s InsightStatus) {
 		hx-get={ fmt.Sprintf("/partials/tunnels/%s/insights?run=%d", url.PathEscape(s.TunnelID), s.LatestID) }
 		hx-trigger="every 10s"
 		hx-swap="outerHTML"
-		class="mb-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-400"
+		class="mt-1 text-xs"
 	>
-		if s.LogsOn {
-			if !s.Covered {
-				<span>Logs of this tunnel are not recorded (CFTM_LOGS_TUNNELS).</span>
-			} else if len(s.Recorders) == 0 {
-				<span>No connector to record.</span>
-			}
-			for _, r := range s.Recorders {
-				<span class="inline-flex flex-wrap items-center gap-1">
-					<span class="mono">{ r.Connector }</span>
-					<span class={ recorderClass(r) }>{ recorderText(r) }</span>
-					if !r.NextAt.IsZero() && r.State != "recording" {
-						until
-						@timestamp(FormatTime(r.NextAt), "")
-					}
-				</span>
-			}
+		if r, ok := recorderProblem(s); ok {
+			<p class="text-amber-300">
+				Not listening
+				if !r.NextAt.IsZero() {
+					{ " " }until{ " " }
+					@shortTime(FormatTime(r.NextAt), "")
+				}
+				{ "" }: { r.Detail }
+			</p>
+		}
+		if s.LogsOn && s.Covered && len(s.Recorders) == 0 {
+			<p class="text-slate-400">No connector is running, so there is no log to listen to.</p>
+		}
+		if s.Note != "" {
+			<p class="text-slate-300">Nothing was sent: { s.Note }.</p>
 		}
 		if s.AI.Enabled && s.AI.Ready {
 			if s.Running {
-				<span class="badge badge-warn sm:ml-auto">assessment running</span>
+				<p class="py-1 text-slate-300" role="status">Assessing …</p>
 			} else {
-				<form method="post" action="/insights/assess" class="sm:ml-auto">
+				<form method="post" action="/insights/assess" class="-ml-1">
 					<input type="hidden" name="tunnel" value={ s.TunnelID }/>
-					<button type="submit" class="btn-ghost">Assess now</button>
+					<button type="submit" id="assess-button" class="btn-link">
+						if s.LatestID > 0 {
+							Assess again
+						} else {
+							Assess now
+						}
+					</button>
 				</form>
 			}
-		}
-		if s.Note != "" {
-			<p class="w-full text-slate-300">Nothing was sent: { s.Note }.</p>
 		}
 	</div>
 }
 
-templ insightRun(tunnelID string, run InsightRun, current bool) {
-	if run.Error != "" {
-		<p class="text-sm text-rose-300">
-			@timestamp(FormatTime(run.CreatedAt), "—")
-			{ " " }· failed: { run.Error }
-		</p>
-	} else {
-		if run.Assessment != "" {
-			<p class="mb-4 break-words text-sm text-slate-200">{ run.Assessment }</p>
-		} else {
-			<p class="mb-4 text-sm text-slate-400">The summary was dropped because it stated something the data does not contain.</p>
+// recorderStates is refreshed together with the status bar.
+templ recorderStates(s InsightStatus, swap bool) {
+	<div
+		id="insight-recorders"
+		if swap {
+			hx-swap-oob="true"
 		}
-		if len(run.Recommendations) == 0 {
-			<p class="text-sm text-slate-400">No open recommendations.</p>
-		} else {
-			<ul class="space-y-4">
-				for _, r := range run.Recommendations {
-					<li class="rounded-lg border border-slate-800 bg-slate-950/40 p-4 text-sm">
-						<div class="flex flex-wrap items-start gap-2">
-							<span class={ BadgeClass(r.Urgency) }>{ r.Urgency }</span>
-							<span class="min-w-0 flex-1 basis-48 break-words font-medium text-slate-100">{ r.Title }</span>
-							if current {
-								@findingButton("/findings/ignore", tunnelID, Finding{Code: r.Code, Hostname: r.Hostname, Message: r.Title}, "Mute")
+		class="flex flex-wrap gap-x-4 gap-y-1"
+	>
+		for _, r := range s.Recorders {
+			<span class="inline-flex flex-wrap items-center gap-1">
+				<span class="mono">{ r.Connector }</span>
+				<span class={ recorderClass(r) }>{ recorderText(r) }</span>
+				if !r.NextAt.IsZero() && r.State != "recording" {
+					until{ " " }
+					@shortTime(FormatTime(r.NextAt), "")
+				}
+			</span>
+		}
+	</div>
+}
+
+// InsightStatusUpdate is what the poll gets: the bar and the states further down.
+templ InsightStatusUpdate(s InsightStatus) {
+	@InsightStatusBar(s)
+	if s.LogsOn && s.Covered {
+		@recorderStates(s, true)
+	}
+}
+
+templ recommendations(tunnelID string, list []Recommendation, current bool) {
+	<ul class={ "mt-5 grid items-start gap-3", templ.KV("lg:grid-cols-2", len(list) > 1) }>
+		for _, r := range list {
+			<li class={ "min-w-0 rounded-lg border border-l-4 border-slate-800 bg-slate-950/40 px-4 py-3 text-sm", recommendationEdge(r) }>
+				<div class="flex items-start gap-2">
+					<div class="min-w-0 flex-1">
+						<p class="break-words font-medium text-slate-100">{ r.Title }</p>
+						<p class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400">
+							if r.Over {
+								<span class="badge badge-muted">not seen for 24 h</span>
+							} else {
+								<span class={ BadgeClass(r.Urgency) }>{ r.Urgency }</span>
 							}
-						</div>
-						<dl class="mt-3 space-y-2">
-							<div>
-								<dt class="text-xs uppercase tracking-wide text-slate-500">Cause</dt>
-								<dd class="break-words text-slate-300">{ r.Cause }</dd>
-							</div>
-							<div>
-								<dt class="text-xs uppercase tracking-wide text-slate-500">Next step</dt>
-								<dd class="break-words text-slate-200">{ r.NextStep }</dd>
-							</div>
-							<div>
-								<dt class="text-xs uppercase tracking-wide text-slate-500">Evidence, counted by CFTM</dt>
-								for _, e := range r.Evidence {
-									<dd class="mt-1 break-words text-xs text-slate-400">
-										if e.Hostname != "" {
-											<span class="mono text-slate-300">{ e.Hostname }</span>
-										}
-										{ e.Text }
-										if e.Count > 0 {
-											<span class="block text-slate-500">
-												{ FormatCount(e.Count) }× in total, { FormatCount(e.Recent) }× in the 24 hours before · first{ " " }
-												@timestamp(FormatTime(e.FirstSeen), "—")
-												{ " " }· last{ " " }
-												@timestamp(FormatTime(e.LastSeen), "—")
-											</span>
-										}
-									</dd>
+							if r.Hostname != "" {
+								<span class="mono break-all">{ r.Hostname }</span>
+							} else {
+								<span>whole tunnel</span>
+							}
+						</p>
+					</div>
+					if current {
+						@findingForm("/findings/ignore", tunnelID, Finding{Code: r.Code, Hostname: r.Hostname, Message: r.Title}, "Mute", "btn-link")
+					}
+				</div>
+				<p class="mt-2 break-words text-slate-200"><span class="text-slate-400">Next step:</span> { r.NextStep }</p>
+				<details class="mt-2 text-xs">
+					<summary class="fold">Why, and the evidence</summary>
+					<p class="mt-2 break-words text-sm text-slate-300">{ r.Cause }</p>
+					<p class="mt-2 text-slate-400">Counted by CFTM:</p>
+					<ul class="mt-1 space-y-1.5">
+						for _, e := range r.Evidence {
+							<li class="break-words text-slate-300">
+								if e.Hostname != "" {
+									<span class="mono">{ e.Hostname }</span>
 								}
-							</div>
-						</dl>
+								{ e.Text }
+								if e.Count > 0 {
+									<span class="block text-slate-400">
+										{ FormatCount(e.Count) }× in total, { FormatCount(e.Recent) }× in the 24 hours before · first{ " " }
+										@shortTime(FormatTime(e.FirstSeen), "—")
+										{ " " }· last{ " " }
+										@shortTime(FormatTime(e.LastSeen), "—")
+									</span>
+								}
+							</li>
+						}
+					</ul>
+				</details>
+			</li>
+		}
+	</ul>
+}
+
+templ mutedRecommendations(in Insights) {
+	<details class="mt-3 text-xs">
+		<summary class="fold">Muted recommendations ({ fmt.Sprintf("%d", len(in.Muted)) })</summary>
+		<ul class="mt-2 space-y-1">
+			for _, f := range in.Muted {
+				<li class="flex flex-wrap items-center gap-x-3 text-slate-400">
+					<span class="min-w-0 flex-1 basis-60 break-words">
+						if f.Hostname != "" {
+							<span class="mono mr-1">{ f.Hostname }</span>
+						}
+						{ f.Message }
+					</span>
+					<span class="shrink-0">
+						muted{ " " }
+						@shortTime(FormatTime(f.MutedAt), "—")
+					</span>
+					@findingForm("/findings/restore", in.TunnelID, f, "Restore", "btn-link")
+				</li>
+			}
+		</ul>
+	</details>
+}
+
+templ logMessages(tunnelID string, r LogRecording) {
+	<div class="mt-6">
+		<h3 class="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Log messages</h3>
+		if len(r.Patterns) == 0 {
+			<p class="text-sm text-slate-300">
+				if r.Since.IsZero() {
+					Nothing was recorded yet.
+				} else {
+					No message at the level { r.Level } or above so far.
+				}
+			</p>
+		} else {
+			{{ first, rest := splitPatterns(r.Patterns) }}
+			<div data-sort-scope>
+				<div class="log-head">
+					<span data-sort-key="kind">Kind</span>
+					<span data-sort-key="host">Service</span>
+					<span data-sort-key="count" class="sm:text-right">24 h</span>
+					<span data-sort-key="last">Last</span>
+					<span class="hidden sm:inline">Trend</span>
+				</div>
+				<ul class="divide-y divide-slate-800/60" data-sort-list>
+					for _, p := range first {
+						@logMessage(tunnelID, p)
+					}
+				</ul>
+				if len(rest) > 0 {
+					<details class="border-t border-slate-800/60 text-xs">
+						<summary class="fold py-2">{ fmt.Sprintf("%d more", len(rest)) }</summary>
+						<ul class="divide-y divide-slate-800/60" data-sort-list>
+							for _, p := range rest {
+								@logMessage(tunnelID, p)
+							}
+						</ul>
+					</details>
+				}
+			</div>
+			<p class="mt-2 text-xs text-slate-400">
+				Counted while CFTM listened, so the real numbers can be higher.
+				if r.Bursts > 0 {
+					<span class="text-amber-300">
+						In { plural(r.Bursts, "second") } there were so many messages that cloudflared probably dropped some.
+					</span>
+				}
+			</p>
+		}
+	</div>
+}
+
+templ logMessage(tunnelID string, p LogPattern) {
+	<li
+		data-kind={ fmt.Sprintf("%d %s", meaningRank(p), p.Label) }
+		data-host={ patternHost(p) }
+		data-count={ fmt.Sprintf("%d", p.Recent) }
+		data-last={ fmt.Sprintf("%d", p.LastSeen.Unix()) }
+	>
+		<details>
+			<summary class="log-row">
+				<span class="flex min-w-0 items-start gap-2">
+					<span class={ meaningClass(p) } aria-hidden="true"></span>
+					<span class="min-w-0 break-words text-sm">
+						<span class={ templ.KV("text-slate-100", !p.quiet()), templ.KV("text-slate-300", p.quiet()) }>{ p.Label }</span>
+						<span class="block text-xs text-slate-400 sm:ml-1 sm:inline">{ meaningLabel(p) }</span>
+					</span>
+				</span>
+				<span class="order-3 mono min-w-0 break-all pl-[1.125rem] sm:order-none sm:pl-0">{ patternHost(p) }</span>
+				<span class="text-right text-sm tabular-nums text-slate-200">{ FormatCount(p.Recent) }<span class="ml-1 text-xs text-slate-400 sm:hidden">in 24 h</span></span>
+				<span class="order-4 text-right text-xs text-slate-400 sm:order-none sm:text-left">
+					@shortTime(FormatTime(p.LastSeen), "—")
+				</span>
+				<span class="hidden sm:block">
+					@trend(p.Trend)
+				</span>
+			</summary>
+			<div class="space-y-1 pb-3 pl-[1.125rem] text-xs text-slate-400">
+				<p class="mono break-words text-slate-200">{ p.Text }</p>
+				<p>{ p.Explanation }</p>
+				<p>
+					{ FormatCount(p.Count) }× in total · first{ " " }
+					@shortTime(FormatTime(p.FirstSeen), "—")
+					{ " " }· logged by cloudflared as { p.Level }
+					if p.Service != "" {
+						{ " " }· service <span class="mono">{ p.Service }</span>
+					}
+				</p>
+				<div class="sm:hidden">
+					@trend(p.Trend)
+				</div>
+				if !p.quiet() && p.Meaning != "unknown" {
+					<div class="-ml-1">
+						@findingForm("/findings/ignore", tunnelID, Finding{Code: p.Code, Hostname: p.Subject, Message: p.Label}, "Mute this message", "btn-link")
+					</div>
+				}
+			</div>
+		</details>
+	</li>
+}
+
+// trend leaves out the hours in which nobody listened.
+templ trend(hours []TrendHour) {
+	<svg viewBox="0 0 96 20" width="96" height="20" role="img" aria-label={ fmt.Sprintf("Per hour over the last 24 hours, at most %s", FormatCount(trendMost(hours))) } class="fill-slate-400">
+		<title>{ fmt.Sprintf("Per hour over the last 24 hours, at most %s", FormatCount(trendMost(hours))) }</title>
+		for _, bar := range trendBars(hours) {
+			<rect x={ bar.X } y={ bar.Y } width="3" height={ bar.Height }></rect>
+		}
+	</svg>
+}
+
+templ insightDetails(in Insights) {
+	<details class="mt-6 border-t border-slate-800 pt-4 text-xs text-slate-400">
+		<summary class="fold text-sm">Details</summary>
+		if in.AI.Enabled {
+			<h3 class="mb-1 mt-4 font-semibold uppercase tracking-wide">Assessment</h3>
+			<ul class="space-y-1">
+				<li>
+					@insightSchedule(in.Schedule)
+				</li>
+				if in.Latest != nil {
+					<li>
+						@runFacts(*in.Latest)
 					</li>
 				}
+				<li>A model can be wrong. These are suggestions, and CFTM never acts on them.</li>
 			</ul>
+			if in.Latest != nil && in.Latest.Payload != "" {
+				<details class="mt-2">
+					<summary class="fold">What was sent</summary>
+					<pre class="payload">{ in.Latest.Payload }</pre>
+				</details>
+			}
+			if in.Preview != "" {
+				<details class="mt-2">
+					<summary class="fold">What would be sent to { in.AI.Destination } now</summary>
+					<p class="mt-2">
+						Addresses, mail addresses, tokens, cookies, headers, paths, queries and identifiers were removed.
+					</p>
+					<pre class="payload">{ in.Preview }</pre>
+				</details>
+			}
+			if len(in.Older) > 0 {
+				<details class="mt-2">
+					<summary class="fold">Earlier assessments ({ fmt.Sprintf("%d", len(in.Older)) })</summary>
+					<div class="mt-3 space-y-6">
+						for _, run := range in.Older {
+							<div class="border-l-2 border-slate-800 pl-3">
+								@olderRun(in.TunnelID, run)
+							</div>
+						}
+					</div>
+				</details>
+			}
 		}
-		<p class="mt-3 text-xs text-slate-500">
-			Written by { run.Model } on{ " " }
-			@timestamp(FormatTime(run.CreatedAt), "—")
-			{ " " }({ run.Trigger }) from { FormatCount(run.Lines) } log messages in { FormatCount(run.Patterns) } patterns since{ " " }
-			@timestamp(FormatTime(run.Since), "—")
-			{ " " }with { FormatShare(run.Percent) } of the last 24 hours recorded. { run.Tokens }, { run.Cost }.
-			if run.Muted > 0 {
-				{ fmt.Sprintf("%d muted.", run.Muted) }
+		if in.Logs.Enabled && in.Logs.Covered {
+			@recordingDetails(in.Logs, in.Status)
+		}
+	</details>
+}
+
+templ insightSchedule(s InsightSchedule) {
+	if s.Interval > 0 {
+		Assessed every { FormatSpan(s.Interval) }, if there is something new.
+		if s.Reason != "" {
+			Next: { s.Reason }.
+		} else if s.Retry {
+			Next attempt after the failure from{ " " }
+			@shortTime(FormatTime(s.Next), "now")
+			{ " " }on.
+		} else {
+			Next: from{ " " }
+			@shortTime(FormatTime(s.Next), "now")
+			{ " " }on.
+		}
+	} else {
+		Assessed only by hand (CFTM_AI_INTERVAL).
+	}
+}
+
+templ runFacts(run InsightRun) {
+	if run.Model == "" {
+		Written by CFTM without a model, because there was nothing left to assess.
+	} else {
+		Written by { run.Model } { triggerLabel(run.Trigger) } ({ run.Tokens }). It covers the time since{ " " }
+		@shortTime(FormatTime(run.Since), "—")
+		{ " " }with { plural(run.Lines, "log message") } of { plural(run.Patterns, "kind") }.
+		if run.Muted > 0 {
+			{ fmt.Sprintf("%d muted.", run.Muted) }
+		}
+		if run.Discarded > 0 {
+			{ plural(run.Discarded, "statement") } dropped, because the data does not support it.
+		}
+	}
+}
+
+templ olderRun(tunnelID string, run InsightRun) {
+	<p class="text-slate-300">
+		@shortTime(FormatTime(run.CreatedAt), "—")
+	</p>
+	if run.Error != "" {
+		<p class="mt-1 text-amber-200">Failed: { run.Error }</p>
+	} else {
+		<p class="mt-1 break-words text-sm text-slate-200">
+			if run.Assessment != "" {
+				{ run.Assessment }
+			} else {
+				The summary was dropped because it stated something the data does not contain.
 			}
-			if run.Discarded > 0 {
-				{ fmt.Sprintf("%d statement(s) dropped, because the data does not support them.", run.Discarded) }
-			}
-			A model can be wrong: these are suggestions, and CFTM never acts on them.
+		</p>
+		if len(run.Recommendations) > 0 {
+			@recommendations(tunnelID, run.Recommendations, false)
+		}
+		<p class="mt-2">
+			@runFacts(run)
 		</p>
 		if run.Payload != "" {
-			<details class="mt-2 text-xs text-slate-400">
-				<summary class="cursor-pointer">What was sent</summary>
+			<details class="mt-2">
+				<summary class="fold">What was sent</summary>
 				<pre class="payload">{ run.Payload }</pre>
 			</details>
 		}
 	}
 }
 
-templ logRecording(r LogRecording) {
-	<div class="mt-6 border-t border-slate-800 pt-4">
-		<h3 class="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Log messages</h3>
-		if r.Covered {
-			<div class="flex gap-0.5" title="Recorded part of the last 24 hours, half an hour per segment">
-				for _, s := range r.Segments {
-					<span class={ SegmentClass(s) } title={ s.Label }></span>
-				}
-			</div>
-			<p class="mt-2 text-xs text-slate-400">
-				{ FormatShare(r.Percent) } of the last 24 hours recorded. Empty and pale segments were not or only
-				partly recorded: whatever happened there is missing below.
-			</p>
-			if r.Silent > 0 {
-				<p class="mt-1 text-xs text-slate-400">
-					Another { FormatShare(r.Silent) }: the log was open, but silent, and cloudflared did not confirm that it
-					was still there. Probably nothing was logged, but messages may have been missed.
-				</p>
-			}
-			if len(r.Gaps) > 0 {
-				<details class="mt-1 text-xs text-slate-500">
-					<summary class="cursor-pointer">Why parts are missing</summary>
-					<ul class="mt-1 space-y-1">
-						for _, g := range r.Gaps {
-							<li>{ g.Reason }: { FormatSpan(g.Total) } in { fmt.Sprintf("%d", g.Count) } gap(s)</li>
-						}
-					</ul>
-				</details>
-			}
-			if r.Bursts > 0 {
-				<p class="alert-warn mt-3">
-					In { FormatCount(r.Bursts) } second(s) of the last 24 hours there were so many messages that cloudflared
-					probably dropped some. The counts below are lower bounds.
-				</p>
-			}
+templ recordingDetails(r LogRecording, s InsightStatus) {
+	<h3 class="mb-2 mt-5 font-semibold uppercase tracking-wide">Recording</h3>
+	@recorderStates(s, false)
+	<div class="mt-2 flex gap-0.5" aria-hidden="true">
+		for _, segment := range r.Segments {
+			<span class={ SegmentClass(segment) } title={ segment.Label }></span>
 		}
-		if len(r.Patterns) == 0 {
-			<p class="mt-4 text-sm text-slate-400">Nothing recorded at the level { r.Level } or above.</p>
-		} else {
-			@logPatterns(r)
-		}
-		<p class="mt-3 text-xs text-slate-500">
-			Equal messages are counted together and kept for { fmt.Sprintf("%d", r.Retention) } days. Addresses, paths and identifiers were removed
-			before storing.
-		</p>
 	</div>
-}
-
-templ logPatterns(r LogRecording) {
-	{{ first, rest := splitPatterns(r.Patterns) }}
-	<ul class="mt-4 divide-y divide-slate-800/60">
-		for _, p := range first {
-			@logPattern(p)
+	<p class="mt-1 flex flex-wrap gap-x-4">
+		<span>The last 24 hours:</span>
+		<span><span class="mr-1 inline-block h-2 w-2 rounded-sm bg-sky-500/80"></span>recorded as planned</span>
+		<span><span class="mr-1 inline-block h-2 w-2 rounded-sm bg-slate-400/50"></span>open but silent</span>
+		<span><span class="mr-1 inline-block h-2 w-2 rounded-sm bg-amber-400/70"></span>missing</span>
+	</p>
+	<ul class="mt-2 space-y-1">
+		<li>
+			CFTM { listensText(r) }, which is at most { FormatShare(r.Planned) } of the time. Recorded: { FormatShare(r.Percent) } of the last 24 hours.
+			A short problem between two recordings can go unnoticed.
+		</li>
+		if r.Silent >= 1 {
+			<li>
+				Another { FormatShare(r.Silent) }: the log was open, but silent, and cloudflared did not confirm that it was
+				still there. Probably nothing was logged, but messages may have been missed.
+			</li>
 		}
+		for _, g := range r.Gaps {
+			if !g.Planned {
+				<li class="text-amber-300">Missing { FormatSpan(g.Total) }: { g.Reason }</li>
+			}
+		}
+		<li>
+			Level { r.Level } and above. Equal messages are counted together and kept for { fmt.Sprintf("%d", r.Retention) } days.
+			Addresses, paths and identifiers were removed before storing.
+		</li>
 	</ul>
-	if len(rest) > 0 {
-		<details class="text-xs text-slate-400">
-			<summary class="cursor-pointer py-2">{ fmt.Sprintf("%d more", len(rest)) }</summary>
-			<ul class="divide-y divide-slate-800/60">
-				for _, p := range rest {
-					@logPattern(p)
-				}
-			</ul>
-		</details>
-	}
-}
-
-templ logPattern(p LogPattern) {
-	<li class="py-3 text-sm">
-		<div class="flex flex-wrap items-center gap-2">
-			<span class={ LevelBadgeClass(p.Level) }>{ p.Level }</span>
-			<span class="font-medium text-slate-200" title={ p.Explanation }>{ p.Label }</span>
-			if p.Hostname != "" {
-				<span class="mono min-w-0 break-all">{ p.Hostname }</span>
-			}
-			<span class="ml-auto shrink-0 text-xs text-slate-300">
-				{ FormatCount(p.Recent) }×
-				<span class="text-slate-500">in 24 h</span>
-			</span>
-		</div>
-		<p class="mono mt-1 break-words">{ p.Text }</p>
-		<p class="mt-1 text-xs text-slate-500">
-			{ p.Explanation }
-		</p>
-		<p class="mt-1 text-xs text-slate-500">
-			{ FormatCount(p.Count) }× in total · first{ " " }
-			@timestamp(FormatTime(p.FirstSeen), "—")
-			{ " " }· last{ " " }
-			@timestamp(FormatTime(p.LastSeen), "—")
-			if p.Service != "" {
-				{ " " }· service <span class="mono">{ p.Service }</span>
-			}
-		</p>
-	</li>
 }

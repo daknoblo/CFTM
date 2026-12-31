@@ -70,6 +70,15 @@ templ timestamp(t string, fallback string) {
 	}
 }
 
+// shortTime is a timestamp for tight places: only the time if it is from today.
+templ shortTime(t string, fallback string) {
+	if t == "" {
+		<span class="text-slate-400">{ fallback }</span>
+	} else {
+		<time datetime={ t } data-short class="whitespace-nowrap">{ t }</time>
+	}
+}
+
 // hostnameLink opens the public URL of a hostname in a new tab. It must not be
 // used inside another anchor, so the dashboard cards keep plain text.
 templ hostnameLink(host string, class string) {

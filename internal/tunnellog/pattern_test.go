@@ -45,6 +45,10 @@ func TestBatchRecognizesProblems(t *testing.T) {
 			originLine(1, "http://files:8080", "Incoming request ended abruptly: context canceled"),
 		}, store.LogPattern{Category: CategoryCanceled, Hostname: "files.example.com", Service: "http://files:8080", Count: 1,
 			Template: "Incoming request ended abruptly: context canceled"}},
+		{"canceled QUIC stream", []cloudflare.LogLine{
+			{Level: "error", Event: "cloudflared", Message: "Failed to handle QUIC stream", Error: "stream 4711 canceled by remote with error code 0", IngressRule: -1},
+		}, store.LogPattern{Category: CategoryCanceled, Count: 1,
+			Template: "Failed to handle QUIC stream: stream N canceled by remote with error code N"}},
 		{"QUIC timeout", []cloudflare.LogLine{
 			{Level: "error", Event: "cloudflared", Message: "Serve tunnel error", Error: "failed to accept QUIC stream: timeout: no recent network activity", IngressRule: -1},
 		}, store.LogPattern{Category: CategoryEdgeTimeout, Count: 1,
@@ -78,6 +82,28 @@ func TestBatchRecognizesProblems(t *testing.T) {
 }
 
 // A line and its lonely duplicate have to end up in the same pattern.
+func TestPlannedGap(t *testing.T) {
+	cfg := Config{Session: 5 * time.Minute, Pause: 15 * time.Minute}
+	now := time.Now()
+	for _, tt := range []struct {
+		reason string
+		length time.Duration
+		want   bool
+	}{
+		{reasonPlanned, 15 * time.Minute, true},
+		// After an unconfirmed end one turn is left out.
+		{reasonPlanned, 35*time.Minute + 20*time.Second, true},
+		// CFTM was stopped during a pause and could not say so.
+		{reasonPlanned, 3 * time.Hour, false},
+		{reasonLost, 15 * time.Minute, false},
+		{reasonNotRunning, time.Minute, false},
+	} {
+		if got := cfg.PlannedGap(Gap{Span: Span{now, now.Add(tt.length)}, Reason: tt.reason}); got != tt.want {
+			t.Errorf("%s for %s: planned = %v, want %v", tt.reason, tt.length, got, tt.want)
+		}
+	}
+}
+
 func TestBatchMergesBothShapes(t *testing.T) {
 	refused := unreachable + "dial tcp 127.0.0.1:8096: connect: connection refused"
 	b := NewBatch(testRules, 50)

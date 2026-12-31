@@ -92,10 +92,69 @@
     @apply bg-sky-500/80;
   }
   .beat-silent {
-    @apply bg-slate-500/50;
+    @apply bg-slate-400/50;
   }
-  .beat-partial {
-    @apply bg-sky-500/30;
+  .beat-missing {
+    @apply bg-amber-400/70;
+  }
+
+  /* State of a tunnel at a glance. */
+  .light {
+    @apply mt-1.5 inline-block h-4 w-4 shrink-0 rounded-full bg-sky-400 ring-4 ring-sky-400/20;
+  }
+  .light-critical {
+    @apply bg-rose-500 ring-rose-500/20;
+  }
+  .light-warning {
+    @apply bg-amber-400 ring-amber-400/20;
+  }
+  .light-ok {
+    @apply bg-emerald-500 ring-emerald-500/20;
+  }
+
+  /* What a log message means, not the level it was logged at. */
+  .meaning {
+    @apply mt-1.5 inline-block h-2.5 w-2.5 shrink-0 rounded-full bg-slate-600;
+  }
+  .meaning-outage {
+    @apply bg-rose-500;
+  }
+  .meaning-trouble {
+    @apply bg-amber-400;
+  }
+  .meaning-unknown {
+    @apply bg-slate-300;
+  }
+
+  /* Log messages: one line per message on a wide screen, two on a phone. */
+  .log-row {
+    @apply grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-4 gap-y-0.5 py-2 sm:grid-cols-[minmax(0,5fr)_minmax(0,4fr)_4.5rem_7rem_6rem];
+  }
+  .log-head {
+    @apply flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs font-semibold text-slate-400 sm:grid sm:grid-cols-[minmax(0,5fr)_minmax(0,4fr)_4.5rem_7rem_6rem];
+  }
+  summary.log-row {
+    @apply cursor-pointer list-none rounded hover:bg-slate-800/40;
+  }
+  summary.log-row::-webkit-details-marker {
+    display: none;
+  }
+
+  .sort-button {
+    @apply rounded py-1 font-semibold text-slate-400 transition hover:text-white;
+  }
+  .sort-button[data-order="asc"]::after {
+    content: " ↑";
+  }
+  .sort-button[data-order="desc"]::after {
+    content: " ↓";
+  }
+
+  .btn-link {
+    @apply rounded px-1 py-1 text-xs text-slate-400 underline decoration-slate-600 underline-offset-2 transition hover:text-white;
+  }
+  .fold {
+    @apply cursor-pointer rounded py-1 text-slate-400 transition hover:text-slate-100;
   }
 
   /* Data sent to a model, readable without scrolling sideways on a phone. */

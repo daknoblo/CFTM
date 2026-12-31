@@ -17,11 +17,14 @@ const (
 	tunnelEdge = "3f1c9b2a-0e64-4a71-9d3c-5b8e1a2f4c6d"
 	tunnelHome = "8c5d0e71-2b93-4f18-a6e2-7d4b9c3a1e50"
 	tunnelLab  = "b27a6f04-91d5-4c3e-8f17-2a6c5e0b9d84"
+	// tunnelOffice has no problem at all.
+	tunnelOffice = "6d3e8a15-47b0-4c29-b5f8-1e9a7c2d0f36"
 )
 
 const (
-	connectorEdge = "5e0a7d34-6c1f-4b92-8a3e-91d27c4f60b8"
-	connectorHome = "d94b1f62-3a87-4e05-b7c9-08f5e2a6137d"
+	connectorEdge   = "5e0a7d34-6c1f-4b92-8a3e-91d27c4f60b8"
+	connectorHome   = "d94b1f62-3a87-4e05-b7c9-08f5e2a6137d"
+	connectorOffice = "27c8f0b4-95de-4a61-8d02-e4b7a93c5f10"
 )
 
 // Handler serves the subset of the Cloudflare API that the collector uses. The
@@ -184,13 +187,12 @@ func accessRequests(now time.Time) []map[string]any {
 	return out
 }
 
-// alertPolicies covers only the flagship tunnel, so the other two demonstrate
-// the finding for a tunnel Cloudflare would stay quiet about.
+// alertPolicies leaves out two tunnels, so they demonstrate the finding for a tunnel Cloudflare would stay quiet about.
 func alertPolicies() []map[string]any {
 	return []map[string]any{{
 		"id": "pol-tunnel-health", "name": "Edge tunnel health",
 		"alert_type": "tunnel_health_event", "enabled": true,
-		"filters":    map[string]any{"tunnel_id": []string{tunnelEdge}},
+		"filters":    map[string]any{"tunnel_id": []string{tunnelEdge, tunnelOffice}},
 		"mechanisms": map[string]any{"email": []map[string]any{{"id": "ops@example.com"}}},
 	}}
 }
@@ -208,8 +210,11 @@ func rfc3339(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 func tunnels(now time.Time) []map[string]any {
 	conn := func(uuid, colo, origin string, opened time.Time) map[string]any {
 		connector := connectorEdge
-		if origin == "198.51.100.42" {
+		switch origin {
+		case "198.51.100.42":
 			connector = connectorHome
+		case "192.0.2.80":
+			connector = connectorOffice
 		}
 		return map[string]any{
 			"uuid": uuid, "client_id": connector, "colo_name": colo,
@@ -249,6 +254,18 @@ func tunnels(now time.Time) []map[string]any {
 			"conns_inactive_at": rfc3339(now.Add(-95 * time.Minute)),
 			"connections":       []map[string]any{},
 		},
+		{
+			"id": tunnelOffice, "name": "office", "status": "healthy",
+			"tun_type": "cfd_tunnel", "config_src": "cloudflare", "remote_config": true,
+			"created_at":      rfc3339(now.AddDate(0, -5, 0)),
+			"conns_active_at": rfc3339(now.Add(-9 * 24 * time.Hour)),
+			"connections": []map[string]any{
+				conn("a1b2c3d4-3333-4a2b-8c3d-000000000001", "HAM", "192.0.2.80", now.Add(-9*24*time.Hour)),
+				conn("a1b2c3d4-3333-4a2b-8c3d-000000000002", "HAM", "192.0.2.80", now.Add(-9*24*time.Hour)),
+				conn("a1b2c3d4-3333-4a2b-8c3d-000000000003", "AMS", "192.0.2.80", now.Add(-9*24*time.Hour)),
+				conn("a1b2c3d4-3333-4a2b-8c3d-000000000004", "AMS", "192.0.2.80", now.Add(-9*24*time.Hour)),
+			},
+		},
 	}
 }
 
@@ -266,6 +283,12 @@ func connectors(tunnelID string, now time.Time) []map[string]any {
 			"id": connectorHome, "arch": "linux_arm64", "config_version": 6,
 			"version": "2026.1.2", "features": []string{"ha-origin"},
 			"run_at": rfc3339(now.Add(-4 * time.Hour)),
+		}}
+	case tunnelOffice:
+		return []map[string]any{{
+			"id": connectorOffice, "arch": "linux_amd64", "config_version": 3,
+			"version": latestCloudflared, "features": []string{"ha-origin", "quic"},
+			"run_at": rfc3339(now.Add(-9 * 24 * time.Hour)),
 		}}
 	default:
 		return []map[string]any{}
@@ -309,6 +332,15 @@ func configuration(tunnelID string) map[string]any {
 				catchAll,
 			}},
 		}
+	case tunnelOffice:
+		return map[string]any{
+			"version": 3, "source": "cloudflare", "tunnel_id": tunnelID,
+			"config": map[string]any{"ingress": []map[string]any{
+				rule("files.example.com", "http://127.0.0.1:8090", nil),
+				rule("tickets.example.com", "http://127.0.0.1:8085", nil),
+				catchAll,
+			}},
+		}
 	default:
 		return map[string]any{
 			"version": 2, "source": "cloudflare", "tunnel_id": tunnelID,
@@ -341,6 +373,8 @@ func accessApps() []map[string]any {
 		app("app-photos", "Photos", "photos.example.com"),
 		app("app-books", "Books", "books.example.com"),
 		app("app-home", "Home automation", "home.example.com"),
+		app("app-files", "Files", "files.example.com"),
+		app("app-tickets", "Tickets", "tickets.example.com"),
 		app("app-orphan", "Retired service", "old.example.com"),
 	}
 }

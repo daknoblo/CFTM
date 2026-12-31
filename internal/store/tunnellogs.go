@@ -162,6 +162,56 @@ func (s *Store) LogPatterns(ctx context.Context, tunnelID string, recentSince ti
 	return out, rows.Err()
 }
 
+// LogPatternHours returns how often each pattern of a tunnel occurred per hour
+// since the given time, by fingerprint and the start of the hour in Unix time.
+func (s *Store) LogPatternHours(ctx context.Context, tunnelID string, since time.Time) (map[string]map[int64]int, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT fingerprint, hour, count FROM log_pattern_hours WHERE tunnel_id = ? AND hour >= ?`,
+		tunnelID, toUnix(since.Truncate(time.Hour)))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := map[string]map[int64]int{}
+	for rows.Next() {
+		var (
+			fingerprint string
+			hour        int64
+			count       int
+		)
+		if err := rows.Scan(&fingerprint, &hour, &count); err != nil {
+			return nil, err
+		}
+		if out[fingerprint] == nil {
+			out[fingerprint] = map[int64]int{}
+		}
+		out[fingerprint][hour] = count
+	}
+	return out, rows.Err()
+}
+
+// LogRecording says since when the logs of a tunnel are known.
+type LogRecording struct {
+	// Tried is when the first attempt was made, Began when the first session began.
+	Tried, Began time.Time
+	// Completed is when enough had been recorded for the first time.
+	Completed time.Time
+}
+
+// LogRecording looks at all sessions that are still stored. Any time it cannot
+// find is zero.
+func (s *Store) LogRecording(ctx context.Context, tunnelID string, enough time.Duration) (LogRecording, error) {
+	var tried, began, completed int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(MIN(started_at), 0), COALESCE(MIN(CASE WHEN ended_at > started_at THEN started_at END), 0),
+			COALESCE((SELECT MIN(ended_at) FROM
+				(SELECT ended_at, SUM(ended_at - started_at) OVER (ORDER BY ended_at, id) AS total
+				 FROM log_sessions WHERE tunnel_id = ? AND end_reason <> '') WHERE total >= ?), 0)
+		 FROM log_sessions WHERE tunnel_id = ?`, tunnelID, max(int64(enough.Seconds()), 1), tunnelID).Scan(&tried, &began, &completed)
+	return LogRecording{fromUnix(tried), fromUnix(began), fromUnix(completed)}, err
+}
+
 // StartLogSession records that a stream was opened.
 func (s *Store) StartLogSession(ctx context.Context, session LogSession) (int64, error) {
 	res, err := s.db.ExecContext(ctx,

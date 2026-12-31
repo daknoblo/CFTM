@@ -86,9 +86,7 @@ type Config struct {
 	AIAPIKey          string
 	AIModel           string
 	AIInterval        time.Duration
-	AIMonthlyBudget   float64
-	AIPriceInput      float64
-	AIPriceOutput     float64
+	AIMaxPerDay       int
 	AIMaxOutputTokens int
 	AISendHostnames   bool
 }
@@ -241,7 +239,12 @@ func (c *Config) loadInsights(fail func(string, ...any)) {
 	if c.AISendHostnames, err = envBool("CFTM_AI_SEND_HOSTNAMES", true); err != nil {
 		fail("%w", err)
 	}
-	if c.AIInterval, err = envOptionalDuration("CFTM_AI_INTERVAL", 0); err != nil {
+	// Without logs there is little to assess, so then it takes an explicit wish.
+	interval := time.Duration(0)
+	if c.LogsEnabled {
+		interval = 6 * time.Hour
+	}
+	if c.AIInterval, err = envOptionalDuration("CFTM_AI_INTERVAL", interval); err != nil {
 		fail("%w", err)
 	} else if c.AIInterval > 0 && c.AIInterval < time.Hour {
 		fail("CFTM_AI_INTERVAL must be off or at least 1h, got %s", c.AIInterval)
@@ -249,13 +252,7 @@ func (c *Config) loadInsights(fail func(string, ...any)) {
 	if c.AIMaxOutputTokens, err = envInt("CFTM_AI_MAX_OUTPUT_TOKENS", 6000, 500); err != nil {
 		fail("%w", err)
 	}
-	if c.AIMonthlyBudget, err = envAmount("CFTM_AI_MONTHLY_BUDGET", 5); err != nil {
-		fail("%w", err)
-	}
-	if c.AIPriceInput, err = envAmount("CFTM_AI_PRICE_INPUT", 10); err != nil {
-		fail("%w", err)
-	}
-	if c.AIPriceOutput, err = envAmount("CFTM_AI_PRICE_OUTPUT", 50); err != nil {
+	if c.AIMaxPerDay, err = envInt("CFTM_AI_MAX_PER_DAY", 100, 1); err != nil {
 		fail("%w", err)
 	}
 }
@@ -330,19 +327,6 @@ func envOptionalDuration(key string, def time.Duration) (time.Duration, error) {
 		return 0, nil
 	}
 	return envDuration(key, def)
-}
-
-// envAmount reads an amount of money.
-func envAmount(key string, def float64) (float64, error) {
-	raw := strings.TrimSpace(os.Getenv(key))
-	if raw == "" {
-		return def, nil
-	}
-	v, err := strconv.ParseFloat(raw, 64)
-	if err != nil || !(v >= 0 && v <= 1e6) {
-		return def, fmt.Errorf("%s: invalid amount %q", key, raw)
-	}
-	return v, nil
 }
 
 func envInt(key string, def, minValue int) (int, error) {

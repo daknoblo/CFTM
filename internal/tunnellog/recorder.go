@@ -461,6 +461,27 @@ func describe(err error) string {
 	return reasonFailed
 }
 
+// PlannedGap reports whether a gap is only the pause the settings ask for. If
+// CFTM stops during a pause, the gap keeps that reason but gets longer.
+func (c Config) PlannedGap(g Gap) bool {
+	return (g.Reason == reasonPlanned || g.Reason == reasonStarting) && g.To.Sub(g.From) <= c.LongestPause()
+}
+
+// LongestPause is how long nothing is recorded at most if all goes well. After a
+// session that cloudflared did not confirm, one turn is left out.
+func (c Config) LongestPause() time.Duration {
+	const opening = 2 * time.Minute
+	if c.Pause == 0 {
+		return opening
+	}
+	return c.Session + 2*c.Pause + opening
+}
+
+// PlannedShare is the part of the time the settings record at best.
+func (c Config) PlannedShare() float64 {
+	return float64(c.Session) / float64(c.Session+c.Pause)
+}
+
 // outcome is how a session ended. err is nil if it lasted as planned.
 type outcome struct {
 	reason string

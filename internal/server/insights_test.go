@@ -18,6 +18,7 @@ import (
 	"github.com/daknoblo/CFTM/internal/insights"
 	"github.com/daknoblo/CFTM/internal/store"
 	"github.com/daknoblo/CFTM/internal/tunnellog"
+	"github.com/daknoblo/CFTM/internal/web"
 )
 
 const (
@@ -49,7 +50,7 @@ func withInsights(t *testing.T, srv *Server, edge *fakeedge.Edge, answer string)
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := insights.New(client, srv.store, recorder, insights.Config{MonthlyBudget: 1, PriceInput: 1, PriceOutput: 1, SendHostnames: true}, log)
+	service := insights.New(client, srv.store, recorder, insights.Config{MaxPerDay: 1, SendHostnames: true}, log)
 	srv.cfg.LogsSeparateToken = true
 	srv.WithInsights(recorder, service)
 
@@ -131,7 +132,7 @@ func TestInsightsFromLogToPage(t *testing.T) {
 
 	overview := get(t, h, "/insights").Body.String()
 	detail := get(t, h, page).Body.String()
-	for _, want := range []string{"media.example.com is down", "test-model", "&lt;b&gt;One&lt;/b&gt;", "1 statement(s) dropped", "What was sent", "[private-ip]:8096"} {
+	for _, want := range []string{"media.example.com is down", "test-model", "&lt;b&gt;One&lt;/b&gt;", "1 statement dropped", "What was sent", "[private-ip]:8096"} {
 		if !strings.Contains(detail, want) {
 			t.Errorf("tunnel page lacks %q", want)
 		}
@@ -150,6 +151,11 @@ func TestInsightsFromLogToPage(t *testing.T) {
 		}
 	}
 
+	// The message itself can be muted, too.
+	if !strings.Contains(detail, "Mute this message") {
+		t.Error("the log message cannot be muted")
+	}
+
 	// Muting works like for findings and survives on the overview.
 	post(t, h, "/findings/ignore", url.Values{"code": {"insight_origin_refused"}, "tunnel": {logTunnel},
 		"hostname": {"media.example.com"}, "message": {"media.example.com is down"}})
@@ -157,8 +163,199 @@ func TestInsightsFromLogToPage(t *testing.T) {
 		t.Error("overview shows a muted recommendation")
 	}
 	body := get(t, h, page).Body.String()
-	if !strings.Contains(body, "Muted recommendations (1)") || strings.Contains(body, "Muted (1)") {
+	if !strings.Contains(body, "Muted recommendations (1)") || strings.Contains(body, "Muted (1)") || strings.Contains(body, "visitors got an error") {
 		t.Error("the muted recommendation is not listed on its own")
+	}
+}
+
+// The light must not be greener than what CFTM knows, and no redder than what the
+// operator still wants to hear about.
+func TestInsightState(t *testing.T) {
+	srv, _ := newTestServer(t)
+	addLogTunnel(t, srv)
+	srv.insights = insights.New(nil, srv.store, nil, insights.Config{}, srv.log)
+	srv.cfg.ProbeEnabled = true
+	snap, err := srv.loadSnapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnel, _, err := srv.store.Tunnel(t.Context(), logTunnel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := func(code, host string) store.FindingRef {
+		return store.FindingRef{Code: code, TunnelID: logTunnel, Hostname: host}
+	}
+	for _, f := range srv.findingsFor(t.Context(), snap, tunnel) {
+		snap.ignored[ref(f.Code, f.Hostname)] = true
+	}
+
+	run := func(code, urgency string) *store.InsightRun {
+		out := &store.InsightRun{TunnelID: logTunnel, CreatedAt: snap.now.Add(-3 * time.Hour), Status: store.InsightOK, Assessment: "Said by the model.", Judged: []string{"known"}}
+		if code != "" {
+			out.Recommendations = `[{"code":"` + code + `","hostname":"media.example.com","urgency":"` + urgency + `","title":"Look",
+				"evidence":[{"kind":"log_pattern","hostname":"media.example.com","text":"Service not running: refused"}]}]`
+		}
+		return out
+	}
+	log := func(meaning string, recent int) web.LogRecording {
+		return web.LogRecording{Percent: 25, Patterns: []web.LogPattern{{Label: "Service not running", Text: "refused", Meaning: meaning,
+			Hostname: "media.example.com", Recent: recent, Fingerprint: "known"}}}
+	}
+	changed := func(l web.LogRecording, change func(*web.LogRecording)) web.LogRecording { change(&l); return l }
+	unchecked := run("", "")
+	unchecked.Discarded = 1
+	outage, collecting := log("outage", 4), log("outage", 4)
+	collecting.Collecting = true
+	failed := map[string]store.ProbeResult{"media.example.com": {Class: "origin_error", CheckedAt: snap.now.Add(-time.Minute)}}
+	stale := map[string]store.ProbeResult{"media.example.com": {Class: "origin_error", CheckedAt: snap.now.Add(-24 * time.Hour)}}
+
+	for _, tt := range []struct {
+		name            string
+		run             *store.InsightRun
+		logs            web.LogRecording
+		probes          map[string]store.ProbeResult
+		level, sentence string
+		later           bool
+	}{
+		{"all quiet", run("", ""), web.LogRecording{}, nil, "ok", "Said by the model.", false},
+		{"a mere improvement", run("insight_version_drift", "info"), web.LogRecording{}, nil, "ok", "Said by the model.", false},
+		{"a serious recommendation", run("insight_origin_refused", "critical"), outage, nil, "critical", "Said by the model.", false},
+		{"an outage the assessment does not mention", run("", ""), outage, nil, "warning", "Said by the model.", true},
+		{"an outage that is over", run("", ""), log("outage", 0), nil, "ok", "Said by the model.", false},
+		{"trouble the model has judged", run("", ""), log("trouble", 500), nil, "ok", "Said by the model.", false},
+		{"trouble the model was not told of", run("", ""), changed(log("trouble", 500), func(l *web.LogRecording) { l.Patterns[0].Fingerprint = "new" }),
+			nil, "warning", "Said by the model.", true},
+		{"trouble in an answer that was dropped", unchecked, log("trouble", 500), nil, "warning", "Said by the model.", true},
+		{"a recommendation about something that is over", run("insight_origin_refused", "critical"), log("outage", 0), nil, "ok", "What the last assessment found", false},
+		{"a check that fails after the outage in the log is over", run("insight_origin_refused", "critical"), log("outage", 0), failed, "warning", "What the last assessment found", true},
+		{"the same while nobody listened", run("insight_origin_refused", "critical"), changed(log("outage", 0), func(l *web.LogRecording) { l.Missing = 20 * time.Hour }),
+			nil, "critical", "Said by the model.", false},
+		{"a muted outage the assessment leaves out", run("", ""), changed(outage, func(l *web.LogRecording) {
+			l.Patterns = []web.LogPattern{outage.Patterns[0]}
+			l.Patterns[0].Muted = true
+		}),
+			nil, "ok", "Said by the model.", false},
+		{"recording never worked", nil, web.LogRecording{Failing: true}, nil, "warning", "The logs could not be recorded", false},
+		{"trouble nobody has judged", nil, log("trouble", 500), nil, "warning", "media.example.com: service not running", false},
+		{"a failed check", run("", ""), web.LogRecording{}, failed, "warning", "Said by the model.", true},
+		{"a check from long ago", run("", ""), web.LogRecording{}, stale, "ok", "Said by the model.", false},
+		{"a failed check next to other advice", run("insight_version_drift", "info"), web.LogRecording{}, failed, "warning", "Said by the model.", true},
+		{"a failed check with a muted recommendation", run("", ""), web.LogRecording{}, failed, "ok", "Said by the model.", false},
+		{"no assessment yet", nil, web.LogRecording{Collecting: true}, nil, "collecting", "Nothing stands out so far", false},
+		{"assessed, but still collecting", run("", ""), web.LogRecording{Collecting: true}, nil, "collecting", "Said by the model.", false},
+		{"an outage before the first assessment", nil, collecting, nil,
+			"warning", "media.example.com: service not running", false},
+	} {
+		snap.probes = tt.probes
+		snap.ignored[ref("insight_origin_refused", "media.example.com")] = strings.Contains(tt.name, "muted recommendation")
+		got := srv.insightState(t.Context(), snap, tunnel, tt.run, tt.logs)
+		if got.Level != tt.level || !strings.HasPrefix(got.Sentence, tt.sentence) || (got.Later != "") != tt.later {
+			t.Errorf("%s: %+v, want %s, %q and later = %v", tt.name, got, tt.level, tt.sentence, tt.later)
+		}
+	}
+}
+
+// Messages that belong to no hostname are muted by their service, one at a time.
+func TestMutingAMessageWithoutAHostname(t *testing.T) {
+	srv, h := newTestServer(t)
+	addLogTunnel(t, srv)
+	srv.recorder = tunnellog.NewRecorder(nil, srv.store, tunnellog.Config{Session: time.Minute}, nil, srv.log)
+	now := time.Now()
+	var patterns []store.LogPattern
+	for _, name := range []string{"proxy", "storage"} {
+		patterns = append(patterns, store.LogPattern{Fingerprint: name, Category: tunnellog.CategoryRefused, Service: "http://" + name + ":80", Count: 5, FirstSeen: now, LastSeen: now})
+	}
+	if err := srv.store.AddLogPatterns(t.Context(), logTunnel, patterns, 10); err != nil {
+		t.Fatal(err)
+	}
+	form := `name="hostname" value="http://proxy:80"`
+	if body := get(t, h, "/tunnels/"+logTunnel).Body.String(); !strings.Contains(body, form) {
+		t.Fatalf("the page lacks %s", form)
+	}
+	post(t, h, "/findings/ignore", url.Values{"code": {"insight_origin_refused"}, "tunnel": {logTunnel}, "hostname": {"http://proxy:80"}})
+	snap, err := srv.loadSnapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := srv.logRecording(t.Context(), snap, store.Tunnel{ID: logTunnel, Name: "home-lab"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range got.Patterns {
+		if p.Muted != (p.Fingerprint == "proxy") {
+			t.Errorf("%s: muted = %v", p.Fingerprint, p.Muted)
+		}
+	}
+}
+
+// Pauses are part of the plan. Only what should have been recorded is missing.
+func TestLogRecordingTellsPausesFromGaps(t *testing.T) {
+	srv, _ := newTestServer(t)
+	addLogTunnel(t, srv)
+	srv.recorder = tunnellog.NewRecorder(nil, srv.store, tunnellog.Config{Session: 5 * time.Minute, Pause: 15 * time.Minute}, nil, srv.log)
+	tunnel, _, err := srv.store.Tunnel(t.Context(), logTunnel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	snap := snapshot{now: now, connectors: map[string][]store.Connector{logTunnel: {{ID: logConnector}}}}
+	record := func(hoursAgo int, reason string) {
+		t.Helper()
+		for i := range 3 {
+			at := now.Add(-time.Duration(hoursAgo)*time.Hour + time.Duration(i)*20*time.Minute)
+			if _, err := srv.store.StartLogSession(t.Context(), store.LogSession{TunnelID: logTunnel, ConnectorID: logConnector,
+				StartedAt: at, EndedAt: at.Add(5 * time.Minute), ConfirmedAt: at.Add(5 * time.Minute), EndReason: reason}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	const planned = "planned pause between two sessions"
+	record(2, planned)
+	record(1, planned)
+	got, err := srv.logRecording(t.Context(), snap, tunnel)
+	if err != nil || got.Missing != 0 || !got.Collecting || len(got.Gaps) != 1 || !got.Gaps[0].Planned {
+		t.Errorf("two hours in: %+v (err %v), want only planned pauses and collecting", got.Gaps, err)
+	}
+	// Nothing for ten hours, although CFTM left no note about it.
+	record(12, planned)
+	got, err = srv.logRecording(t.Context(), snap, tunnel)
+	if err != nil || got.Missing < 9*time.Hour || got.Missing > 10*time.Hour || got.Collecting {
+		t.Errorf("after a break: missing %s, collecting %v (err %v), want about nine hours", got.Missing, got.Collecting, err)
+	}
+	states := map[string]int{}
+	for _, s := range got.Segments {
+		states[s.State]++
+	}
+	if states["missing"] < 17 || states["recorded"] < 5 || states[""] < 23 {
+		t.Errorf("segments = %v, want the time before the first recording left empty", states)
+	}
+}
+
+// A window that begins in the middle of a pause is not incomplete.
+func TestLogRecordingAtTheEdgeOfTheWindow(t *testing.T) {
+	for _, cfg := range []tunnellog.Config{{Session: 5 * time.Minute, Pause: 15 * time.Minute}, {Session: 55 * time.Minute, Pause: 2 * time.Hour}} {
+		srv, _ := newTestServer(t)
+		addLogTunnel(t, srv)
+		srv.recorder = tunnellog.NewRecorder(nil, srv.store, cfg, nil, srv.log)
+		tunnel, _, err := srv.store.Tunnel(t.Context(), logTunnel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		for at := now.Add(-24*time.Hour - cfg.Session - time.Minute); at.Before(now); at = at.Add(cfg.Session + cfg.Pause) {
+			if _, err := srv.store.StartLogSession(t.Context(), store.LogSession{TunnelID: logTunnel, ConnectorID: logConnector, Lines: 1,
+				StartedAt: at, EndedAt: at.Add(cfg.Session), ConfirmedAt: at.Add(cfg.Session), EndReason: "planned pause between two sessions"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := srv.logRecording(t.Context(), snapshot{now: now}, tunnel)
+		if err != nil || got.Missing != 0 || len(got.Gaps) != 1 || !got.Gaps[0].Planned || got.Segments[0].State != "recorded" {
+			t.Errorf("%s of %s: missing %s, gaps %+v (err %v), want planned pauses only", cfg.Session, cfg.Pause, got.Missing, got.Gaps, err)
+		}
+		if want := int(24 * time.Hour / (cfg.Session + cfg.Pause)); got.Lines > want+1 {
+			t.Errorf("lines = %d, want those of the window only", got.Lines)
+		}
 	}
 }
 

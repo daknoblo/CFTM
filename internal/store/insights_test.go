@@ -183,3 +183,71 @@ func TestInsightRunsAreLimitedPerTunnel(t *testing.T) {
 		t.Errorf("runs = %d, newest %d (err %v), want the newest %d", len(got), got[0].Discarded, err, maxInsightRuns)
 	}
 }
+
+// The page keeps showing the last assessment that worked, however often the model
+// has failed since.
+func TestLastGoodInsightRunOutlivesFailures(t *testing.T) {
+	s := openTest(t)
+	add := func(status, assessment string) {
+		t.Helper()
+		if err := s.AddInsightRun(t.Context(), InsightRun{TunnelID: "t1", CreatedAt: time.Now(), Status: status, Assessment: assessment}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(InsightOK, "old")
+	add(InsightOK, "good")
+	for range maxInsightRuns + 5 {
+		add(InsightFailed, "")
+	}
+	got, err := s.InsightRuns(t.Context(), "t1", 3)
+	if err != nil || len(got) != 4 || got[0].Status != InsightFailed || got[3].Assessment != "good" {
+		t.Errorf("InsightRuns() = %+v, %v, want three failures and the last good one", got, err)
+	}
+	if got, err := s.InsightRuns(t.Context(), "t1", 100); err != nil || len(got) != maxInsightRuns+1 {
+		t.Errorf("kept %d runs (err %v), want the older good one gone", len(got), err)
+	}
+}
+
+// Sessions that keep breaking off add up to a recording as well.
+func TestLogRecording(t *testing.T) {
+	s := openTest(t)
+	start := time.Unix(100000, 0)
+	add := func(minute int, length time.Duration, reason string) {
+		t.Helper()
+		at := start.Add(time.Duration(minute) * time.Minute)
+		if _, err := s.StartLogSession(t.Context(), LogSession{TunnelID: "t1", StartedAt: at, EndedAt: at.Add(length), EndReason: reason}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want LogRecording) {
+		t.Helper()
+		got, err := s.LogRecording(t.Context(), "t1", 150*time.Second)
+		if err != nil || !got.Tried.Equal(want.Tried) || !got.Began.Equal(want.Began) || !got.Completed.Equal(want.Completed) {
+			t.Errorf("LogRecording() = %+v, %v, want %+v", got, err, want)
+		}
+	}
+	check(LogRecording{})
+	add(0, 0, "refused")
+	check(LogRecording{Tried: start})
+	add(1, time.Minute, "lost")
+	add(3, time.Minute, "lost")
+	add(5, time.Hour, "")
+	check(LogRecording{Tried: start, Began: start.Add(time.Minute)})
+	add(70, time.Minute, "lost")
+	check(LogRecording{Tried: start, Began: start.Add(time.Minute), Completed: start.Add(71 * time.Minute)})
+}
+
+func TestLogPatternHours(t *testing.T) {
+	s := openTest(t)
+	hour := time.Now().Truncate(time.Hour)
+	for ago, count := range map[time.Duration]int{0: 3, 2 * time.Hour: 5, 30 * time.Hour: 7} {
+		at := hour.Add(-ago)
+		if err := s.AddLogPatterns(t.Context(), "t1", []LogPattern{{Fingerprint: "a", Count: count, FirstSeen: at, LastSeen: at}}, 10); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.LogPatternHours(t.Context(), "t1", hour.Add(-23*time.Hour))
+	if err != nil || len(got["a"]) != 2 || got["a"][hour.Unix()] != 3 || got["a"][hour.Add(-2*time.Hour).Unix()] != 5 {
+		t.Errorf("LogPatternHours() = %v, %v, want 3 now and 5 two hours ago", got, err)
+	}
+}

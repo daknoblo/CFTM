@@ -229,8 +229,7 @@ func newInsights(cfg config.Config, cf *cloudflare.Client, coll *collector.Colle
 		return nil, nil, err
 	}
 	return recorder, insights.New(client, st, recorder, insights.Config{
-		Interval: cfg.AIInterval, MonthlyBudget: cfg.AIMonthlyBudget,
-		PriceInput: cfg.AIPriceInput, PriceOutput: cfg.AIPriceOutput, SendHostnames: cfg.AISendHostnames,
+		Interval: cfg.AIInterval, MaxPerDay: cfg.AIMaxPerDay, SendHostnames: cfg.AISendHostnames,
 		LogRetention: time.Duration(cfg.LogsRetentionDays) * 24 * time.Hour,
 	}, logger), nil
 }
