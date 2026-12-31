@@ -253,7 +253,7 @@ func TestRecorderSitsThroughSilence(t *testing.T) {
 
 // However sessions end, cloudflared must not be busy for more than its share.
 func TestRecorderNeverExceedsTheLoadLimit(t *testing.T) {
-	const session, pause, lingers = 100 * time.Millisecond, 300 * time.Millisecond, 100 * time.Millisecond
+	const session, pause, lingers = 100 * time.Millisecond, 300 * time.Millisecond, 300 * time.Millisecond
 	for name, edge := range map[string]*fakeedge.Edge{
 		"every session breaks off at once":  {Lingers: lingers, Serve: func(*fakeedge.Session) {}},
 		"every session breaks off later":    {Lingers: lingers, Serve: func(*fakeedge.Session) { time.Sleep(30 * time.Millisecond) }},
@@ -265,7 +265,7 @@ func TestRecorderNeverExceedsTheLoadLimit(t *testing.T) {
 			f.rec.timing.stable, f.rec.timing.answer, f.rec.timing.lost = 0, 50*time.Millisecond, lingers
 			began := time.Now()
 			stop := f.start(t)
-			time.Sleep(2500 * time.Millisecond)
+			time.Sleep(3 * time.Second)
 			stop()
 			// The pause for the last session is still to come.
 			limit := time.Since(began)/4 + session + f.rec.timing.answer + lingers
