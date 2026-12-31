@@ -22,7 +22,7 @@ templ TunnelQualityCard(q TunnelQuality) {
 				<label for="quality-hostname" class="text-sm text-slate-300">Hostname</label>
 				<select id="quality-hostname" name="hostname" class="select-filter max-w-full">
 					for _, host := range q.Hostnames {
-						<option value={ host } selected?={ host == q.Hostname }>{ host }</option>
+						<option value={ host } selected?={ host == q.Hostname }>{ hostLabel(q, host) }</option>
 					}
 				</select>
 				<noscript>
@@ -30,6 +30,11 @@ templ TunnelQualityCard(q TunnelQuality) {
 				</noscript>
 				<span class="text-xs text-slate-500">Probe interval: { q.Interval }</span>
 			</form>
+			if q.State != "" {
+				<p class="alert-info mb-4">
+					This hostname is not being checked ({ MonitoringLabel(q.State) }). The time counts neither as available nor as an outage.
+				</p>
+			}
 			if q.Samples == 0 {
 				<p class="text-sm text-slate-400">No samples in the last 24 hours. Missing measurements are not zero latency or downtime.</p>
 			} else {
@@ -51,6 +56,9 @@ templ TunnelQualityCard(q TunnelQuality) {
 								<line x1="50" x2="950" y1={ fmt.Sprintf("%d", 20+i*17) } y2={ fmt.Sprintf("%d", 20+i*17) }></line>
 							}
 						</g>
+						for _, b := range q.Chart.Bands {
+							<rect data-quality-break x={ b.X } y="20" width={ b.Width } height="170" class="fill-slate-600" fill-opacity="0.35"><title>{ b.Label }, not measured</title></rect>
+						}
 						<path d="M50,20 H950 M50,105 H950 M50,190 H950" class="stroke-slate-700" fill="none"></path>
 						<text x="45" y="24" text-anchor="end" class="fill-slate-400 text-xs">{ fmt.Sprintf("%.0f", q.Chart.MaxMS) }</text>
 						<text x="45" y="109" text-anchor="end" class="fill-slate-400 text-xs">{ fmt.Sprintf("%.0f", q.Chart.MaxMS/2) }</text>
@@ -109,6 +117,9 @@ templ TunnelQualityCard(q TunnelQuality) {
 					<span class="text-violet-400">Variation</span>
 					<span class="text-rose-400">{ fmt.Sprintf("%d failed", q.Failures) }</span>
 					<span class="text-amber-400">{ fmt.Sprintf("%d excluded", q.Excluded) }</span>
+					if len(q.Chart.Bands) > 0 {
+						<span class="text-slate-400">Gray area: checks were switched off</span>
+					}
 					<span class="text-slate-400">{ fmt.Sprintf("%d eligible / %d total checks", q.Successful, q.Samples) }</span>
 				</div>
 				<p class="mt-2 text-xs text-slate-500">

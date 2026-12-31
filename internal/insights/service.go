@@ -60,7 +60,8 @@ type Config struct {
 
 // Source supplies what the web server derives anyway.
 type Source interface {
-	// OpenFindings returns the findings of a tunnel that are not muted.
+	// OpenFindings returns the findings of a tunnel that are not muted and do not
+	// belong to a disabled hostname.
 	OpenFindings(ctx context.Context, tunnelID string) ([]collector.Finding, error)
 	LatestRelease(ctx context.Context) string
 }
@@ -287,6 +288,22 @@ func (s *Service) gather(ctx context.Context, tunnelID string, now time.Time) (I
 	in.Patterns = slices.DeleteFunc(in.Patterns, func(p store.LogPattern) bool {
 		return s.cfg.LogRetention > 0 && now.Sub(p.LastSeen) > s.cfg.LogRetention
 	})
+	monitoring, err := s.store.Monitoring(ctx)
+	if err != nil {
+		return in, err
+	}
+	monitoring.ForgetBreaks(in.Patterns, now)
+	disabled := func(hostname string) bool { return monitoring.Disabled(hostname, now) }
+	in.Patterns = slices.DeleteFunc(in.Patterns, func(p store.LogPattern) bool {
+		return tunnellog.OnlyDisabled(p, in.Ingress, disabled)
+	})
+	in.Ingress = slices.DeleteFunc(in.Ingress, func(r store.IngressRule) bool {
+		if disabled(r.Hostname) {
+			in.Disabled = append(in.Disabled, r)
+			return true
+		}
+		return false
+	})
 	reach := since
 	if s.logs != nil {
 		reach = since.Add(-s.logs.Config().LongestPause())
@@ -303,11 +320,21 @@ func (s *Service) gather(ctx context.Context, tunnelID string, now time.Time) (I
 			continue
 		}
 		seen[r.Hostname] = true
-		history, err := s.store.ProbeHistory(ctx, r.Hostname, since, now)
+		// Results from before a break say nothing about now.
+		valid, active := monitoring.ValidSince(r.Hostname, now)
+		if !active {
+			continue
+		}
+		resumed := valid.After(since)
+		if !resumed {
+			valid = since
+		}
+		history, err := s.store.ProbeHistory(ctx, r.Hostname, valid, now)
 		if err != nil {
 			return in, err
 		}
 		if summary, ok := SummarizeProbes(r.Hostname, history); ok {
+			summary.Resumed = resumed
 			in.Probes = append(in.Probes, summary)
 		}
 	}

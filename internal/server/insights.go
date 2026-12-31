@@ -45,7 +45,8 @@ func (s *Server) OpenFindings(ctx context.Context, tunnelID string) ([]collector
 	}
 	for _, t := range snap.tunnels {
 		if t.ID == tunnelID {
-			return visibleFindings(s.findingsFor(ctx, snap, t), t.ID, snap.ignored), nil
+			open, _ := s.openFindings(ctx, snap, t)
+			return open, nil
 		}
 	}
 	return nil, nil
@@ -90,7 +91,7 @@ func (s *Server) tunnelInsights(ctx context.Context, snap snapshot, t store.Tunn
 		return in, fmt.Errorf("load assessments: %w", err)
 	}
 	for i, run := range runs {
-		view := toWebRun(run, snap.ignored)
+		view := toWebRun(run, snap)
 		if run.Status == store.InsightOK && in.Latest == nil {
 			markOver(view.Recommendations, in.Logs)
 		}
@@ -154,8 +155,13 @@ func (s *Server) insightState(ctx context.Context, snap snapshot, t store.Tunnel
 	}
 	var state web.InsightState
 	assessed := 0
-	var assessedProblems []insights.Recommendation
-	over := false
+	var (
+		assessedProblems []insights.Recommendation
+		// over is set if a recommendation no longer applies, hidden counts those
+		// about services disabled since.
+		over   bool
+		hidden int
+	)
 	if run != nil {
 		// Advice about something that is over does not explain what fails now.
 		assessedProblems = slices.DeleteFunc(insights.Decode(*run), func(r insights.Recommendation) bool {
@@ -163,7 +169,9 @@ func (s *Server) insightState(ctx context.Context, snap snapshot, t store.Tunnel
 				return current(e.Kind, e.Hostname, e.Service, e.Text, logs)
 			})
 		})
-		recommendations := toWebRun(*run, snap.ignored).Recommendations
+		view := toWebRun(*run, snap)
+		recommendations := view.Recommendations
+		hidden = view.Disabled
 		markOver(recommendations, logs)
 		for _, r := range recommendations {
 			if r.Over {
@@ -182,7 +190,7 @@ func (s *Server) insightState(ctx context.Context, snap snapshot, t store.Tunnel
 	var later []web.InsightProblem
 	named := map[string]bool{}
 	for _, p := range logs.Patterns {
-		if p.Recent == 0 || p.Muted || patternAssessed(assessedProblems, p) {
+		if p.Recent == 0 || p.Muted || p.Disabled || patternAssessed(assessedProblems, p) {
 			continue
 		}
 		// What merely looks like trouble is for the model to judge, if it could.
@@ -199,7 +207,7 @@ func (s *Server) insightState(ctx context.Context, snap snapshot, t store.Tunnel
 	}
 	for _, r := range snap.ingress[t.ID] {
 		host := strings.ToLower(r.Hostname)
-		probe, ok := snap.probes[r.Hostname]
+		probe, ok := snap.latestProbe(r.Hostname)
 		if ok && s.probesCurrent(probe, snap.now) && probeClassRank(probe.Class) >= probeFailed && !named[host] && !outageAssessed(assessedProblems, host) && !outageMuted(snap.ignored, t.ID, host) {
 			named[host] = true
 			later = append(later, web.InsightProblem{Urgency: web.LevelWarning, Text: r.Hostname + ": the last check failed"})
@@ -210,7 +218,7 @@ func (s *Server) insightState(ctx context.Context, snap snapshot, t store.Tunnel
 	}
 	state.Points = append(state.Points, later...)
 
-	findings := visibleFindings(s.findingsFor(ctx, snap, t), t.ID, snap.ignored)
+	findings, _ := s.openFindings(ctx, snap, t)
 	state.Findings = len(findings)
 	for _, f := range findings {
 		text := f.Message
@@ -232,7 +240,10 @@ func (s *Server) insightState(ctx context.Context, snap snapshot, t store.Tunnel
 
 	if run != nil {
 		state.Sentence = run.Assessment
-		if over && state.Recommendations == 0 {
+		if hidden > 0 {
+			// The sentence is likely to be about that service.
+			state.Sentence = "A service from the last assessment has been disabled since."
+		} else if over && state.Recommendations == 0 {
 			state.Sentence = "What the last assessment found has not occurred for 24 hours."
 		} else if state.Sentence == "" {
 			state.Sentence = "The summary of the last assessment was dropped, because the data does not support it."
@@ -284,7 +295,7 @@ func patternAssessed(problems []insights.Recommendation, p web.LogPattern) bool 
 func current(kind, hostname, service, text string, logs web.LogRecording) bool {
 	return kind != insights.KindLog || logs.Percent == 0 || logs.Missing > insights.Window/2 ||
 		slices.ContainsFunc(logs.Patterns, func(p web.LogPattern) bool {
-			return p.Recent > 0 && hostname == p.Hostname && service == p.Service && text == p.Label+": "+p.Text
+			return p.Recent > 0 && !p.Disabled && hostname == p.Hostname && service == p.Service && text == p.Label+": "+p.Text
 		})
 }
 
@@ -399,6 +410,7 @@ func (s *Server) logRecording(ctx context.Context, snap snapshot, t store.Tunnel
 	if err != nil {
 		return out, fmt.Errorf("load log patterns: %w", err)
 	}
+	snap.monitoring.ForgetBreaks(patterns, now)
 	hours, err := s.store.LogPatternHours(ctx, t.ID, now.Add(-trendHours*time.Hour))
 	if err != nil {
 		return out, fmt.Errorf("load the trend of log patterns: %w", err)
@@ -414,6 +426,7 @@ func (s *Server) logRecording(ctx context.Context, snap snapshot, t store.Tunnel
 			Fingerprint: p.Fingerprint, Code: insights.MuteCode(p), Subject: subject,
 			Muted:   snap.ignored[store.FindingRef{Code: insights.MuteCode(p), TunnelID: t.ID, Hostname: strings.ToLower(subject)}],
 			Meaning: string(tunnellog.MeaningOf(p.Category)), Trend: trendOf(hours[p.Fingerprint], heard, now),
+			Disabled: tunnellog.OnlyDisabled(p, snap.ingress[t.ID], snap.disabled),
 		})
 	}
 	web.SortPatterns(out.Patterns)
@@ -535,7 +548,22 @@ func groupGaps(cfg tunnellog.Config, gaps []tunnellog.Gap, began time.Time) []we
 	return out
 }
 
-func toWebRun(run store.InsightRun, ignored map[store.FindingRef]bool) web.InsightRun {
+// onlyDisabled reports whether everything a recommendation rests on belongs to
+// disabled hostnames.
+func onlyDisabled(r insights.Recommendation, rules []store.IngressRule, disabled func(string) bool) bool {
+	for _, e := range r.Evidence {
+		if e.Kind == insights.KindLog {
+			if !tunnellog.OnlyDisabled(store.LogPattern{Hostname: e.Hostname, Service: e.Service}, rules, disabled) {
+				return false
+			}
+		} else if !disabled(e.Hostname) {
+			return false
+		}
+	}
+	return len(r.Evidence) > 0
+}
+
+func toWebRun(run store.InsightRun, snap snapshot) web.InsightRun {
 	out := web.InsightRun{
 		CreatedAt: run.CreatedAt, Trigger: run.Trigger, Model: run.Model, Error: run.Error, Assessment: run.Assessment,
 		Discarded: run.Discarded, Lines: run.LogLines, Patterns: run.LogPatterns, Since: run.DataSince, Percent: run.Coverage * 100,
@@ -543,7 +571,11 @@ func toWebRun(run store.InsightRun, ignored map[store.FindingRef]bool) web.Insig
 		Payload: indent(run.Payload),
 	}
 	for _, r := range insights.Decode(run) {
-		if ignored[store.FindingRef{Code: r.Code, TunnelID: run.TunnelID, Hostname: strings.ToLower(r.Hostname)}] {
+		if onlyDisabled(r, snap.ingress[run.TunnelID], snap.disabled) {
+			out.Disabled++
+			continue
+		}
+		if snap.ignored[store.FindingRef{Code: r.Code, TunnelID: run.TunnelID, Hostname: strings.ToLower(r.Hostname)}] {
 			out.Muted++
 			continue
 		}
@@ -617,7 +649,9 @@ func (s *Server) insightTunnel(ctx context.Context, snap snapshot, t store.Tunne
 	row.State = s.insightState(ctx, snap, t, run, logs)
 	row.Covered, row.Missing = logs.Covered, logs.Missing
 	for _, p := range logs.Patterns {
-		row.Messages += p.Recent
+		if !p.Disabled {
+			row.Messages += p.Recent
+		}
 	}
 	return row, nil
 }

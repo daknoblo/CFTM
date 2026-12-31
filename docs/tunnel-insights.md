@@ -222,6 +222,12 @@ failing, a status change, another version or another ingress rule. Assessments n
 clicked. A recommendation can be muted like a finding; it stays muted when the
 model words the same problem differently.
 
+A [disabled](configuration.md#switching-a-hostname-off) hostname is left out
+entirely: its messages, checks, findings and ingress rule are not sent. A message
+in which `cloudflared` names neither hostname nor service cannot be assigned and
+is treated like any other, only the name of the disabled service becomes `[host]`.
+Messages from the time it was off do not count as current once it is enabled again.
+
 With `CFTM_AI_SEND_HOSTNAMES=false` tunnel, host and service names are replaced by
 `hostname-1`, `service-1` and so on before sending, and put back on the page.
 

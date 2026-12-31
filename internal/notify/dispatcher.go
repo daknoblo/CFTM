@@ -52,7 +52,15 @@ func (d *Dispatcher) Dispatch(ctx context.Context, events []store.Event, tunnelN
 		return
 	}
 
+	monitoring, err := d.store.Monitoring(ctx)
+	if err != nil {
+		d.log.Warn("reading monitoring states failed, nothing is held back", "err", err)
+	}
+
 	for _, e := range events {
+		if monitoring.Disabled(e.Hostname, time.Now()) {
+			continue
+		}
 		n, ok := FromEvent(e, tunnelNames[e.TunnelID])
 		if !ok || !d.urgentEnough(n) {
 			continue

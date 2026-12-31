@@ -52,7 +52,7 @@ func FromEvent(e store.Event, tunnelName string) (Notification, bool) {
 	switch e.Kind {
 	// Configuration and inventory changes are expected during normal work and
 	// would train the reader to ignore the channel.
-	case store.EventConfigChanged, store.EventConnectorAdded, store.EventTunnelAdded:
+	case store.EventConfigChanged, store.EventConnectorAdded, store.EventTunnelAdded, store.EventMonitoring:
 		return Notification{}, false
 	}
 

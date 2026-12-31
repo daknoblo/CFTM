@@ -51,6 +51,8 @@ type ProbeSummary struct {
 	StatusCode int
 	Checks     int
 	Failures   int
+	// Resumed says that checks were switched back on within the window.
+	Resumed bool
 }
 
 // Input is everything an assessment of one tunnel is based on.
@@ -59,12 +61,15 @@ type Input struct {
 	Connectors    []store.Connector
 	LatestRelease string
 	Ingress       []store.IngressRule
-	Findings      []collector.Finding
-	Probes        []ProbeSummary
-	Uptime        store.Uptime
-	Patterns      []store.LogPattern
-	LogsEnabled   bool
-	Coverage      tunnellog.Coverage
+	// Disabled are the rules of disabled hostnames. They are not sent, but their
+	// names have to be known to be kept out of other messages.
+	Disabled    []store.IngressRule
+	Findings    []collector.Finding
+	Probes      []ProbeSummary
+	Uptime      store.Uptime
+	Patterns    []store.LogPattern
+	LogsEnabled bool
+	Coverage    tunnellog.Coverage
 	// PlannedShare is the part of the time that is recorded if all goes well.
 	PlannedShare float64
 	Now          time.Time
@@ -171,10 +176,7 @@ func Build(in Input) Facts {
 	names := func(host string) bool {
 		return known(host) || strings.EqualFold(host, in.Tunnel.Name) || placeholderRe.FindString(host) == host
 	}
-	var aliases []alias
-	if !in.SendHostnames {
-		aliases = aliasesFor(in)
-	}
+	aliases := aliasesFor(in)
 	// Names go first: scrubbing could cut a name into pieces that are no longer
 	// recognized.
 	private := func(s string) string { return scrub.Private(replaceNames(s, aliases), names) }
@@ -256,7 +258,11 @@ func Build(in Input) Facts {
 		if p.StatusCode > 0 {
 			text += fmt.Sprintf(" (HTTP %d)", p.StatusCode)
 		}
-		text += fmt.Sprintf(", %d of %d checks failed in the last 24 hours", p.Failures, p.Checks)
+		period := "in the last 24 hours"
+		if p.Resumed {
+			period = "since they were switched back on"
+		}
+		text += fmt.Sprintf(", %d of %d checks failed %s", p.Failures, p.Checks, period)
 		add(fmt.Sprintf("P%d", probes), wireEvidence{Category: p.Class, Message: text},
 			Evidence{Kind: KindProbe, Text: text, Hostname: p.Hostname, topic: "probe"}, p.Class, p.Failures > 0)
 	}
@@ -334,12 +340,17 @@ func stamp(t time.Time) string {
 	return t.UTC().Format("2006-01-02T15:04Z")
 }
 
-// aliasesFor numbers the names of a tunnel, longest first so that a name inside
-// another one is not replaced on its own.
+func aliasPattern(name string) *regexp.Regexp {
+	return regexp.MustCompile(`(?i)(^|[^a-z0-9.-])` + regexp.QuoteMeta(name) + `($|[^a-z0-9-])`)
+}
+
+// aliasesFor numbers the names of a tunnel unless they may be sent, longest first
+// so that a name inside another one is not replaced on its own. Names that only
+// belong to disabled hostnames are always taken out.
 func aliasesFor(in Input) []alias {
 	// A placeholder must not be the real name of something else.
 	taken := map[string]bool{strings.ToLower(in.Tunnel.Name): true}
-	for _, r := range in.Ingress {
+	for _, r := range slices.Concat(in.Ingress, in.Disabled) {
 		taken[strings.ToLower(r.Hostname)] = true
 		taken[strings.ToLower(serviceHost(r.Service))] = true
 	}
@@ -352,12 +363,14 @@ func aliasesFor(in Input) []alias {
 			return
 		}
 		seen[name] = true
+		if in.SendHostnames {
+			return
+		}
 		number[kind]++
 		for taken[fmt.Sprintf("%s-%d", kind, number[kind])] {
 			number[kind]++
 		}
-		out = append(out, alias{name, fmt.Sprintf("%s-%d", kind, number[kind]),
-			regexp.MustCompile(`(?i)(^|[^a-z0-9.-])` + regexp.QuoteMeta(name) + `($|[^a-z0-9-])`)})
+		out = append(out, alias{name, fmt.Sprintf("%s-%d", kind, number[kind]), aliasPattern(name)})
 	}
 	add("tunnel", in.Tunnel.Name)
 	for _, r := range in.Ingress {
@@ -366,6 +379,14 @@ func aliasesFor(in Input) []alias {
 	for _, r := range in.Ingress {
 		if host := serviceHost(r.Service); host != "" {
 			add("service", host)
+		}
+	}
+	for _, r := range in.Disabled {
+		for _, name := range []string{strings.ToLower(r.Hostname), strings.ToLower(serviceHost(r.Service))} {
+			if name != "" && name != "localhost" && !seen[name] {
+				seen[name] = true
+				out = append(out, alias{name, "[host]", aliasPattern(name)})
+			}
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return len(out[i].name) > len(out[j].name) })

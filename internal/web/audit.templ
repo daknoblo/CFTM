@@ -17,7 +17,8 @@ templ AuditPageView(l Layout, p AuditPage) {
 				@timestamp(FormatTime(p.AuditedAt), "never")
 			</p>
 		}
-		@auditUnprotected(p.Unprotected)
+		@auditUnprotected(p.Unprotected, len(p.DisabledUnprotected))
+		@auditDisabled(p.DisabledUnprotected)
 		if p.Origins.Enabled {
 			<div data-filter-scope>
 				<div class="mb-2 flex flex-wrap items-center gap-3">
@@ -39,12 +40,14 @@ templ AuditPageView(l Layout, p AuditPage) {
 	}
 }
 
-templ auditUnprotected(rules []Ingress) {
+templ auditUnprotected(rules []Ingress, disabled int) {
 	<div class="card mb-6">
 		<h2 class="mb-3 text-sm font-semibold uppercase tracking-wide text-slate-400">
 			Hostnames without an Access application ({ fmt.Sprintf("%d", len(rules)) })
 		</h2>
-		if len(rules) == 0 {
+		if len(rules) == 0 && disabled > 0 {
+			<p class="text-sm text-slate-300">Every hostname in use is covered, the disabled ones below are not.</p>
+		} else if len(rules) == 0 {
 			<p class="text-sm text-emerald-300">Every public hostname is covered by an Access application.</p>
 		} else {
 			<ul class="space-y-1 text-sm">
@@ -59,6 +62,36 @@ templ auditUnprotected(rules []Ingress) {
 			</ul>
 		}
 	</div>
+}
+
+// A disabled service stays published, so a missing application is still listed,
+// just not as something that is open right now.
+templ auditDisabled(rules []Ingress) {
+	if len(rules) > 0 {
+		<div class="card mb-6">
+			<h2 class="mb-3 text-sm font-semibold uppercase tracking-wide text-slate-400">
+				Disabled, without an Access application ({ fmt.Sprintf("%d", len(rules)) })
+			</h2>
+			<p class="mb-3 text-xs text-slate-500">
+				The service is off on purpose, but the hostname is still published. Whatever answers on its
+				address next is open to everybody. To close that, remove the hostname from the tunnel or add
+				an application.
+			</p>
+			<ul class="space-y-1 text-sm">
+				for _, rule := range rules {
+					<li class="flex flex-wrap items-center gap-2">
+						<span class="badge badge-muted">disabled</span>
+						@hostnameLink(rule.Hostname, "text-slate-100")
+						<span class="mono">{ rule.Service }</span>
+						<span class="text-slate-500">via { rule.TunnelName }</span>
+						if rule.Monitoring.Note != "" {
+							<span class="text-slate-400">{ rule.Monitoring.Note }</span>
+						}
+					</li>
+				}
+			</ul>
+		</div>
+	}
 }
 
 // Declared via CFTM_EXPECTED_PUBLIC. Listed rather than hidden, so the decision
@@ -81,7 +114,7 @@ templ auditIntentionallyPublic(rules []Ingress) {
 						@hostnameLink(rule.Hostname, "text-slate-100")
 						<span class="mono">{ rule.Service }</span>
 						<span class="text-slate-500">via { rule.TunnelName }</span>
-						<span class={ ProbeBadgeClass(rule.Probe.Class) }>{ probeLabel(rule.Probe) }</span>
+						@probeCell(rule)
 					</li>
 				}
 			</ul>

@@ -146,7 +146,11 @@ templ tunnelCard(c TunnelCard) {
 			@cardStat("Connectors", fmt.Sprintf("%d", c.Connectors))
 			@cardStat("Connections", fmt.Sprintf("%d / 4", c.Connections))
 			@cardStat("Data centers", Join(c.Colos))
-			@cardStat("Hostnames", fmt.Sprintf("%d", c.IngressCount))
+			if c.Disabled > 0 {
+				@cardStat("Hostnames", fmt.Sprintf("%d + %d disabled", c.IngressCount, c.Disabled))
+			} else {
+				@cardStat("Hostnames", fmt.Sprintf("%d", c.IngressCount))
+			}
 			if c.Probes.Checked > 0 {
 				@cardProbes(c.Probes)
 			}

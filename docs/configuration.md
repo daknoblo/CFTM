@@ -72,6 +72,46 @@ Declared hostnames are **still monitored**: they stay in the ingress inventory,
 are still probed, and appear in their own section on the audit page. They just
 stop counting as a gap. Anything not listed keeps raising a warning.
 
+## Switching a hostname off
+
+A service can be off on purpose while its hostname is still in the tunnel
+configuration, for example because Terraform defines it. Left alone, CFTM keeps
+requesting it, every request leaves an error in the log of `cloudflared`, and the
+hostname shows up as a problem. The **Ingress** page and the page of a tunnel
+switch it off, no variable is needed:
+
+| | Checks off | Service disabled |
+| --- | --- | --- |
+| Requests from CFTM | none | none |
+| Findings and notifications | as before | none, see the exception below |
+| Counted among the hostnames and probes | hostname yes, probes no | no |
+| Log messages of the hostname | as before | listed as disabled, never assessed or sent to a model |
+| Recommendations | as before | hidden |
+
+Switching applies at once, also to a round of checks that is under way. A note and
+a day to switch back on are optional; the day begins at midnight in the time zone
+of `TZ`. There is no "until it answers again": without a check CFTM cannot know.
+
+- **Nothing changes at Cloudflare.** The hostname stays published and is reachable
+  as soon as something answers on its address.
+- **Missing protection stays visible.** No Access application, a bypass policy and
+  `noTLSVerify` are still listed for a disabled hostname on the page of its tunnel,
+  and a missing application in the Access audit as well. They are gray, counted
+  nowhere and never notified about.
+  Whatever uses that port next would be open to everybody, and hiding that would
+  make "disabled" sound like "closed".
+- The time is a gap in the response chart: neither available nor an outage.
+- The setting belongs to the hostname, with all its paths. It survives restarts,
+  another service, another position and another tunnel. If no tunnel publishes the
+  hostname any more, it is kept for seven days in a row in case that was a
+  mistake, then removed. The Ingress page lists such settings.
+- Every change is recorded in the event log and part of the JSON API as
+  `monitoring`.
+
+Three things sound alike and are not: **muting** hides one finding,
+`CFTM_EXPECTED_PUBLIC` says that a hostname is public on purpose while everything
+else about it is watched, and **disabling** says that its service is off.
+
 ## Version drift
 
 | Variable | Default | Description |

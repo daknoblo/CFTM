@@ -74,6 +74,19 @@ func Seed(ctx context.Context, st *store.Store, log *slog.Logger) (*collector.Co
 		return nil, nil, fmt.Errorf("request origins: %w", err)
 	}
 
+	for _, p := range []struct {
+		store.MonitoringPeriod
+		ago time.Duration
+	}{
+		{store.MonitoringPeriod{Hostname: "recipes.example.com", State: store.MonitoringDisabled, Note: "Off until the new server is here"}, 9 * 24 * time.Hour},
+		{store.MonitoringPeriod{Hostname: "home.example.com", State: store.MonitoringChecksOff, Note: "Being rebuilt", ResumeAt: time.Date(now.Year(), now.Month(), now.Day()+3, 0, 0, 0, 0, time.Local)}, 7 * time.Hour},
+	} {
+		if err := st.SetMonitoring(ctx, tunnelHome, p.MonitoringPeriod, now.Add(-p.ago)); err != nil {
+			api.Close()
+			return nil, nil, fmt.Errorf("switch off a hostname: %w", err)
+		}
+	}
+
 	// One muted finding so the feature is visible without clicking.
 	err := st.IgnoreFinding(ctx, store.FindingRef{
 		Code:     "access_unprotected",
@@ -184,7 +197,7 @@ type fakeProber struct{}
 
 func (fakeProber) HasServiceToken() bool { return true }
 
-func (fakeProber) ProbeAll(_ context.Context, targets []prober.Target) []store.ProbeResult {
+func (fakeProber) ProbeAll(_ context.Context, targets []prober.Target, _ func(string) bool) []store.ProbeResult {
 	// A fixed table beats randomness here: every class the UI can render should
 	// appear at least once.
 	outcomes := map[string]struct {

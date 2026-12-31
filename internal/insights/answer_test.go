@@ -294,3 +294,28 @@ func TestRecommendationCodeIsStable(t *testing.T) {
 		t.Errorf("code = %q, want insight_origin_refused", got)
 	}
 }
+
+// The name of a disabled service stays out of every message, whether names are
+// sent or not, and no placeholder is mistaken for it.
+func TestNamesOfDisabledHostnamesStayOut(t *testing.T) {
+	for _, names := range []bool{true, false} {
+		in := testInput()
+		in.SendHostnames = names
+		in.Disabled = []store.IngressRule{
+			{Hostname: "vault.example.com", Service: "tcp://secretbox"},
+			// Shares its service with a hostname that is still on.
+			{Hostname: "service-1", Service: in.Ingress[0].Service},
+		}
+		in.Patterns = []store.LogPattern{{Fingerprint: "a", Category: tunnellog.CategoryOther, Level: "error", Count: 1,
+			Template: "dial tcp: address secretbox: missing port in address, vault.example.com"}}
+		payload := Build(in).Payload
+		for _, name := range []string{"secretbox", "vault", "service-1"} {
+			if strings.Contains(payload, name) {
+				t.Errorf("names sent = %v: payload = %s, want it without %s", names, payload, name)
+			}
+		}
+		if got := strings.Contains(payload, "media.example.com"); got != names {
+			t.Errorf("names sent = %v: payload has the active name = %v", names, got)
+		}
+	}
+}

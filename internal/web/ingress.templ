@@ -21,6 +21,12 @@ templ IngressPageView(l Layout, p IngressPage) {
 					data-filter-input
 					aria-label="Filter ingress rules"
 				/>
+				<select class="select-filter" data-filter-state aria-label="Filter by monitoring">
+					<option value="">All</option>
+					<option value="active">Active ({ fmt.Sprintf("%d", len(p.Rules)-p.ChecksOff-p.Disabled) })</option>
+					<option value="checks_off">Checks off ({ fmt.Sprintf("%d", p.ChecksOff) })</option>
+					<option value="disabled">Disabled ({ fmt.Sprintf("%d", p.Disabled) })</option>
+				</select>
 				<span class="text-xs text-slate-500">
 					<span data-filter-count>{ fmt.Sprintf("%d", len(p.Rules)) }</span> of { fmt.Sprintf("%d", len(p.Rules)) } rules
 				</span>
@@ -28,12 +34,14 @@ templ IngressPageView(l Layout, p IngressPage) {
 					<button type="submit" class="btn-ghost">Refresh everything</button>
 				</form>
 			</div>
-			@ingressTable(p.Rules, true)
+			@ingressTable(p.Rules, "")
 		</div>
+		@missingHostnames(p.Missing)
 	}
 }
 
-templ ingressTable(rules []Ingress, showTunnel bool) {
+// ingressTable lists rules. A tunnel ID leaves out the column that names the tunnel.
+templ ingressTable(rules []Ingress, tunnelID string) {
 	if len(rules) == 0 {
 		<p class="text-sm text-slate-500">No ingress rules recorded yet.</p>
 	} else {
@@ -41,7 +49,7 @@ templ ingressTable(rules []Ingress, showTunnel bool) {
 			<table class="w-full">
 				<thead>
 					<tr>
-						if showTunnel {
+						if tunnelID == "" {
 							<th class="table-head">Tunnel</th>
 						}
 						<th class="table-head">Hostname</th>
@@ -52,8 +60,8 @@ templ ingressTable(rules []Ingress, showTunnel bool) {
 				</thead>
 				<tbody>
 					for _, rule := range rules {
-						<tr data-filter-row={ FilterKey(rule.Hostname, rule.Service, rule.TunnelName) }>
-							if showTunnel {
+						<tr data-filter-row={ FilterKey(rule.Hostname, rule.Service, rule.TunnelName, rule.Monitoring.Note) } data-monitoring={ rule.Monitoring.State }>
+							if tunnelID == "" {
 								<td class="table-cell">{ rule.TunnelName }</td>
 							}
 							<td class="table-cell">
@@ -64,6 +72,7 @@ templ ingressTable(rules []Ingress, showTunnel bool) {
 									if rule.Path != "" {
 										<span class="mono ml-1">{ rule.Path }</span>
 									}
+									@monitoringControl(rule, tunnelID)
 								}
 							</td>
 							<td class="table-cell">
@@ -74,20 +83,13 @@ templ ingressTable(rules []Ingress, showTunnel bool) {
 							</td>
 							<td class="table-cell">
 								if rule.Probeable {
-									<span class={ accessBadgeClass(rule.Access) }>{ accessLabel(rule.Access) }</span>
+									<span class={ accessTone(rule) }>{ accessLabel(rule.Access) }</span>
 								} else {
 									<span class="text-slate-600">—</span>
 								}
 							</td>
 							<td class="table-cell">
-								if !rule.Probeable {
-									<span class="badge badge-muted">{ rule.Kind }</span>
-								} else {
-									<span class={ ProbeBadgeClass(rule.Probe.Class) }>{ probeLabel(rule.Probe) }</span>
-									if rule.Probe.Known && rule.Probe.LatencyMS > 0 {
-										<span class="mono ml-1">{ fmt.Sprintf("%dms", rule.Probe.LatencyMS) }</span>
-									}
-								}
+								@probeCell(rule)
 							</td>
 						</tr>
 					}

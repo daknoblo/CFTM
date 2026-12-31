@@ -56,6 +56,8 @@ tokens expire.
   including the Cloudflare data center and origin IP of each.
 - **Ingress inventory** — every public hostname with its origin service and
   `originRequest` settings.
+- **Switching off** — a service that is off on purpose but still in the tunnel
+  configuration can be excluded from checks, or be marked as disabled.
 - **Access audit** — which hostnames have no Access application, which policies
   allow bypass or a service token, and when service tokens expire.
 - **Insights** — optional: what the live logs of a tunnel complain about, as

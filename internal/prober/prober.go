@@ -122,9 +122,12 @@ func Targets(rules []store.IngressRule, publicHostnames map[string]bool) []Targe
 	return out
 }
 
-// ProbeAll checks every target, bounded by the configured concurrency.
-func (p *Prober) ProbeAll(ctx context.Context, targets []Target) []store.ProbeResult {
+// ProbeAll checks every target, bounded by the configured concurrency. skip is
+// asked right before each request, so a hostname that is switched off during the
+// round is left out of it.
+func (p *Prober) ProbeAll(ctx context.Context, targets []Target, skip func(hostname string) bool) []store.ProbeResult {
 	results := make([]store.ProbeResult, len(targets))
+	skipped := make([]bool, len(targets))
 	sem := make(chan struct{}, p.cfg.Concurrency)
 
 	var wg sync.WaitGroup
@@ -156,12 +159,22 @@ func (p *Prober) ProbeAll(ctx context.Context, targets []Target) []store.ProbeRe
 				}
 				return
 			}
+			if skip(target.Hostname) {
+				skipped[i] = true
+				return
+			}
 			results[i] = p.Probe(ctx, target)
 		}()
 	}
 	wg.Wait()
 
-	return results
+	out := results[:0]
+	for i, r := range results {
+		if !skipped[i] {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // Probe checks a single target and classifies the outcome.

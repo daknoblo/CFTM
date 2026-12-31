@@ -20,7 +20,7 @@ templ TunnelPage(l Layout, d TunnelDetail) {
 		}
 		@tunnelConnectors(d.Connectors)
 		@tunnelConnections(d.Connections)
-		@tunnelIngress(d.Ingress)
+		@tunnelIngress(d.Ingress, d.Card.ID)
 		if d.Origins.Enabled {
 			@originCard("Request origins", d.Origins, nil)
 		}
@@ -92,11 +92,11 @@ templ factTime(label string, value string) {
 }
 
 templ tunnelFindings(d TunnelDetail) {
-	if len(d.Card.Findings) > 0 || len(d.Ignored) > 0 {
+	if len(d.Card.Findings) > 0 || len(d.Ignored) > 0 || len(d.Dormant) > 0 {
 		<div class="card mb-6">
 			<h2 class="mb-3 text-sm font-semibold uppercase tracking-wide text-slate-400">Findings</h2>
 			if len(d.Card.Findings) == 0 {
-				<p class="text-sm text-slate-500">Nothing open. Everything this tunnel raised is muted below.</p>
+				<p class="text-sm text-slate-500">Nothing open. What is left is listed below.</p>
 			} else {
 				<ul class="space-y-2">
 					for _, f := range d.Card.Findings {
@@ -113,6 +113,7 @@ templ tunnelFindings(d TunnelDetail) {
 					}
 				</ul>
 			}
+			@dormantFindings(d.Dormant)
 			if len(d.Ignored) > 0 {
 				<h3 class="mb-2 mt-6 text-xs font-semibold uppercase tracking-wide text-slate-500">
 					Muted ({ fmt.Sprintf("%d", len(d.Ignored)) })
@@ -237,12 +238,12 @@ templ tunnelConnections(connections []Connection) {
 	</div>
 }
 
-templ tunnelIngress(rules []Ingress) {
-	<div class="card mb-6">
+templ tunnelIngress(rules []Ingress, tunnelID string) {
+	<div id="ingress" class="card mb-6">
 		<h2 class="mb-3 text-sm font-semibold uppercase tracking-wide text-slate-400">
 			Ingress rules ({ fmt.Sprintf("%d", len(rules)) })
 		</h2>
-		@ingressTable(rules, false)
+		@ingressTable(rules, tunnelID)
 	</div>
 }
 

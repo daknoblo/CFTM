@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -334,6 +335,16 @@ func TestProbeRedactsServiceTokenFromErrors(t *testing.T) {
 	}
 }
 
+func TestProbeAllSkipsWhatWasSwitchedOffMeanwhile(t *testing.T) {
+	var requests atomic.Int32
+	p, _ := newTestProber(t, Config{Concurrency: 1}, func(http.ResponseWriter, *http.Request) { requests.Add(1) })
+	results := p.ProbeAll(t.Context(), []Target{{Hostname: "a.example.com"}, {Hostname: "b.example.com"}},
+		func(host string) bool { return host == "a.example.com" })
+	if requests.Load() != 1 || len(results) != 1 || results[0].Hostname != "b.example.com" {
+		t.Errorf("requests = %d, results = %+v, want only b.example.com", requests.Load(), results)
+	}
+}
+
 func TestProbeAllRespectsConcurrency(t *testing.T) {
 	var (
 		mu      sync.Mutex
@@ -360,7 +371,7 @@ func TestProbeAllRespectsConcurrency(t *testing.T) {
 	for _, hostname := range hostnames {
 		targets = append(targets, Target{Hostname: hostname, UseServiceToken: true})
 	}
-	results := p.ProbeAll(t.Context(), targets)
+	results := p.ProbeAll(t.Context(), targets, func(string) bool { return false })
 
 	if len(results) != len(hostnames) {
 		t.Fatalf("len(results) = %d, want %d", len(results), len(hostnames))

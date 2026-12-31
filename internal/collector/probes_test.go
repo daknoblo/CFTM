@@ -13,14 +13,22 @@ type stubProber struct {
 	class  string
 	token  bool
 	probed []prober.Target
+	// during runs while the round is under way.
+	during func()
 }
 
 func (s *stubProber) HasServiceToken() bool { return s.token }
 
-func (s *stubProber) ProbeAll(_ context.Context, targets []prober.Target) []store.ProbeResult {
+func (s *stubProber) ProbeAll(_ context.Context, targets []prober.Target, skip func(string) bool) []store.ProbeResult {
 	s.probed = targets
+	if s.during != nil {
+		defer s.during()
+	}
 	out := make([]store.ProbeResult, 0, len(targets))
 	for _, target := range targets {
+		if skip(target.Hostname) {
+			continue
+		}
 		out = append(out, store.ProbeResult{
 			Hostname:   target.Hostname,
 			CheckedAt:  time.Now(),
@@ -178,4 +186,129 @@ func probeEvents(t *testing.T, st *store.Store) []store.Event {
 		}
 	}
 	return out
+}
+
+const twoHostnames = `{"success":true,"result":{"version":3,"config":{"ingress":[
+  {"hostname":"app.example.com","service":"http://127.0.0.1:8091"},
+  {"hostname":"files.example.com","service":"http://127.0.0.1:8092"},
+  {"service":"http_status:404"}
+]}}}`
+
+func setMonitoring(t *testing.T, st *store.Store, hostname, state string) {
+	t.Helper()
+	if err := st.SetMonitoring(t.Context(), "t1", store.MonitoringPeriod{Hostname: hostname, State: state}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProbeOnceLeavesOutSwitchedOffHostnames(t *testing.T) {
+	for _, state := range []string{store.MonitoringChecksOff, store.MonitoringDisabled} {
+		t.Run(state, func(t *testing.T) {
+			api := newFakeAPI()
+			api.tunnels.Store(oneHealthyTunnel)
+			api.connectors.Store(oneConnector)
+			api.configuration.Store(twoHostnames)
+			c, st := newTestCollector(t, api)
+			c.PollOnce(t.Context())
+
+			setMonitoring(t, st, "app.example.com", state)
+			p := &stubProber{class: prober.ClassOriginError}
+			if err := c.ProbeOnce(t.Context(), p); err != nil {
+				t.Fatal(err)
+			}
+			if got := p.hostnames(); len(got) != 1 || got[0] != "files.example.com" {
+				t.Errorf("probed = %v, want only files.example.com", got)
+			}
+
+			setMonitoring(t, st, "app.example.com", store.MonitoringActive)
+			if err := c.ProbeOnce(t.Context(), p); err != nil {
+				t.Fatal(err)
+			}
+			if got := p.hostnames(); len(got) != 2 {
+				t.Errorf("probed = %v, want both after switching on", got)
+			}
+		})
+	}
+}
+
+// Switching off while the request is under way must not leave a result, an
+// event or a notification behind.
+func TestProbeOnceDropsResultsOfARoundUnderWay(t *testing.T) {
+	api := newFakeAPI()
+	api.tunnels.Store(oneHealthyTunnel)
+	api.connectors.Store(oneConnector)
+	api.configuration.Store(twoHostnames)
+	c, st := newTestCollector(t, api)
+	c.PollOnce(t.Context())
+
+	p := &stubProber{class: prober.ClassOriginError}
+	p.during = func() { setMonitoring(t, st, "app.example.com", store.MonitoringDisabled) }
+	if err := c.ProbeOnce(t.Context(), p); err != nil {
+		t.Fatal(err)
+	}
+	latest, err := st.LatestProbeResults(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, stored := latest["app.example.com"]; stored || len(latest) != 1 {
+		t.Errorf("results = %+v, want only files.example.com", latest)
+	}
+	if got := probeEvents(t, st); len(got) != 1 || got[0].Hostname != "files.example.com" {
+		t.Errorf("events = %+v, want only files.example.com", got)
+	}
+}
+
+// Whoever switches a hostname on again wants to know how it is doing.
+func TestProbeOnceReportsTheFirstResultAfterABreak(t *testing.T) {
+	api := newFakeAPI()
+	api.tunnels.Store(oneHealthyTunnel)
+	api.connectors.Store(oneConnector)
+	api.configuration.Store(twoHostnames)
+	c, st := newTestCollector(t, api)
+	c.PollOnce(t.Context())
+
+	earlier := time.Now().Add(-time.Hour)
+	if err := st.AddProbeResults(t.Context(), []store.ProbeResult{{Hostname: "app.example.com", CheckedAt: earlier, Class: prober.ClassOriginError}}); err != nil {
+		t.Fatal(err)
+	}
+	setMonitoring(t, st, "app.example.com", store.MonitoringDisabled)
+	setMonitoring(t, st, "app.example.com", store.MonitoringActive)
+	if err := c.ProbeOnce(t.Context(), &stubProber{class: prober.ClassOriginError}); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range probeEvents(t, st) {
+		if e.Hostname == "app.example.com" && e.FromState == "" {
+			return
+		}
+	}
+	t.Error("no event for the first result, want one although the class is the old one")
+}
+
+// A failed or empty answer looks like a removal and must not cost the setting.
+func TestPollKeepsMonitoringThroughFaultyAnswers(t *testing.T) {
+	api := newFakeAPI()
+	api.tunnels.Store(oneHealthyTunnel)
+	api.connectors.Store(oneConnector)
+	api.configuration.Store(twoHostnames)
+	c, st := newTestCollector(t, api)
+	c.PollOnce(t.Context())
+	setMonitoring(t, st, "app.example.com", store.MonitoringDisabled)
+
+	for _, broken := range []func(){
+		func() { api.fail.Store(true) },
+		func() { api.fail.Store(false); api.tunnels.Store(`{"success":true,"result":[]}`) },
+	} {
+		broken()
+		c.PollOnce(t.Context())
+		m, err := st.Monitoring(t.Context())
+		if err != nil || !m.Disabled("app.example.com", time.Now()) {
+			t.Fatalf("setting lost after a faulty answer (err %v)", err)
+		}
+	}
+	api.tunnels.Store(oneHealthyTunnel)
+	c.PollOnce(t.Context())
+	m, _ := st.Monitoring(t.Context())
+	if p, ok := m.Current("app.example.com", time.Now()); !ok || !p.MissingSince.IsZero() {
+		t.Errorf("period = %+v, %v, want it untouched once the hostname is back", p, ok)
+	}
 }

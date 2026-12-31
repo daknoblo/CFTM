@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -150,5 +151,30 @@ func TestDiscardIsTheDefaultTransport(t *testing.T) {
 	d := New(newStore(t), nil, Config{Enabled: true}, slog.New(slog.DiscardHandler))
 	if got, want := d.Transport(), "none"; got != want {
 		t.Errorf("Transport() = %q, want %q", got, want)
+	}
+}
+
+func TestDisabledHostnamesAreNotNotified(t *testing.T) {
+	st, rec := newStore(t), &recorder{}
+	d := newDispatcher(t, st, rec, Config{MinSeverity: "info"})
+	at := time.Now()
+	if err := st.SetMonitoring(t.Context(), "t1", store.MonitoringPeriod{Hostname: "off.example.com", State: store.MonitoringDisabled}, at); err != nil {
+		t.Fatal(err)
+	}
+	event := func(kind, host string) store.Event {
+		return store.Event{Timestamp: at, Kind: kind, TunnelID: "t1", Hostname: host, ToState: "origin_error"}
+	}
+	d.Dispatch(t.Context(), []store.Event{
+		event(store.EventProbe, "off.example.com"), event(store.EventProbe, "on.example.com"),
+		event(store.EventTunnelStatus, ""), event(store.EventMonitoring, "on.example.com"),
+	}, nil)
+
+	var got []string
+	for _, n := range rec.sent {
+		got = append(got, n.Kind+" "+n.Hostname)
+	}
+	want := "probe on.example.com, tunnel_status "
+	if strings.Join(got, ", ") != want {
+		t.Errorf("sent %q, want %q", strings.Join(got, ", "), want)
 	}
 }

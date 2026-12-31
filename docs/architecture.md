@@ -41,8 +41,8 @@ flowchart LR
     V --> A[JSON API]
 ```
 
-The collector only writes; the HTTP layer only reads, apart from muting and from
-queueing an assessment. Nothing is cached in
+The collector only writes; the HTTP layer only reads, apart from muting, from
+switching hostnames off and from queueing an assessment. Nothing is cached in
 memory between requests apart from the collector's own status, so a page always
 reflects what is actually in the database.
 
@@ -156,6 +156,20 @@ minutes ago does not report a near-zero 30-day figure.
 The heartbeat bar splits the last 24 hours into 48 buckets and renders the
 **worst** status seen in each, so a five-minute outage stays visible instead of
 being averaged away.
+
+## Switched off hostnames
+
+`hostname_monitoring` stores one row per period with its state, beginning and end;
+the row without an end is the current state. `store.Monitoring` answers every
+question about it: whether a hostname is to be checked, from when on a probe
+result describes the present, and which stretches of the chart are gaps. The
+prober asks again right before each request, and results of a request that was
+already under way are dropped.
+
+Findings are still evaluated for a disabled hostname. `openFindings` then keeps
+only those `ConcernsExposure` names, apart from the open ones. A hostname counts
+as gone only in a cycle without any error, and its setting is removed after seven
+days of absence that were observed without a long interruption.
 
 ## HTTP quality history
 

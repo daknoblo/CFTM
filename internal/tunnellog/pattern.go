@@ -111,6 +111,28 @@ func Names(rules []store.IngressRule) scrub.Names {
 	return func(host string) bool { return known[host] }
 }
 
+// OnlyDisabled reports whether a pattern belongs to nothing but disabled
+// hostnames, by its hostname or else by a service that no other one uses.
+func OnlyDisabled(p store.LogPattern, rules []store.IngressRule, disabled func(hostname string) bool) bool {
+	if p.Hostname != "" {
+		return disabled(p.Hostname)
+	}
+	if p.Service == "" {
+		return false
+	}
+	known, found := Names(rules), false
+	for _, r := range rules {
+		if scrub.Service(r.Service, known) != p.Service {
+			continue
+		}
+		if !disabled(r.Hostname) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
 // Batch turns log lines into counted patterns. It is not safe for concurrent use.
 type Batch struct {
 	rules    []store.IngressRule

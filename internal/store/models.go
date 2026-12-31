@@ -101,6 +101,7 @@ const (
 	EventServiceTokenAging = "service_token_aging"
 	EventOriginCountry     = "origin_country"
 	EventPollFailed        = "poll_failed"
+	EventMonitoring        = "monitoring"
 )
 
 // Event is a single entry of the UI event log.

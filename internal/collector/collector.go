@@ -161,7 +161,15 @@ func (c *Collector) PollOnce(ctx context.Context) {
 // pruneEveryCycles keeps retention cheap without a second scheduler.
 const pruneEveryCycles = 120
 
+// MonitoringGrace is how long the setting of a hostname survives its
+// disappearance from every tunnel configuration.
+const MonitoringGrace = 7 * 24 * time.Hour
+
 func (c *Collector) poll(ctx context.Context, now time.Time) error {
+	if err := c.store.ResumeDueMonitoring(ctx, now); err != nil {
+		c.log.Warn("ending monitoring breaks failed", "err", err)
+	}
+
 	apiTunnels, err := c.cf.ListTunnels(ctx)
 	c.record(ctx, CapTunnels, err)
 	if err != nil {
@@ -195,6 +203,9 @@ func (c *Collector) poll(ctx context.Context, now time.Time) error {
 	}
 
 	c.appendEvents(ctx, events)
+	if err := c.store.ReconcileMonitoring(ctx, len(errs) == 0, MonitoringGrace, now); err != nil {
+		c.log.Warn("cleaning up monitoring settings failed", "err", err)
+	}
 	return errors.Join(errs...)
 }
 

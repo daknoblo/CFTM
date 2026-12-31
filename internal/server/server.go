@@ -148,6 +148,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /findings/ignore", s.handleIgnoreFinding)
 	mux.HandleFunc("POST /findings/restore", s.handleRestoreFinding)
 	mux.HandleFunc("POST /insights/assess", s.handleAssess)
+	mux.HandleFunc("POST /hostnames/monitoring", s.handleMonitoring)
 
 	mux.HandleFunc("GET /api/tunnels", s.handleAPITunnels)
 	mux.HandleFunc("GET /api/tunnels/{id}", s.handleAPITunnel)
