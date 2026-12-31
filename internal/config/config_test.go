@@ -92,9 +92,7 @@ func TestLoadInvalidValues(t *testing.T) {
 		{"log level with request headers", "CFTM_LOGS_LEVEL", "debug", "headers and cookies"},
 		{"log session beyond Cloudflare's limit", "CFTM_LOGS_SESSION", "2h", "between 1m and 55m"},
 		{"assessments too often", "CFTM_AI_INTERVAL", "5m", "at least 1h"},
-		{"negative budget", "CFTM_AI_MONTHLY_BUDGET", "-1", "invalid amount"},
-		{"budget without a limit", "CFTM_AI_MONTHLY_BUDGET", "Inf", "invalid amount"},
-		{"budget that is no number", "CFTM_AI_MONTHLY_BUDGET", "NaN", "invalid amount"},
+		{"no assessments per day", "CFTM_AI_MAX_PER_DAY", "0", "at least 1"},
 		{"bool not parsable", "CFTM_PROBE_ENABLED", "yes please", "invalid boolean"},
 	}
 
@@ -196,6 +194,27 @@ func TestInsightsAreOffByDefault(t *testing.T) {
 	}
 }
 
+// Whoever records logs and has a model wants them assessed.
+func TestAssessmentsFollowTheLogs(t *testing.T) {
+	for _, tt := range []struct {
+		logs, interval string
+		want           time.Duration
+	}{
+		{"true", "", 6 * time.Hour},
+		{"true", "24h", 24 * time.Hour},
+		{"true", "off", 0},
+		{"false", "", 0},
+		{"false", "12h", 12 * time.Hour},
+	} {
+		setRequired(t)
+		t.Setenv("CFTM_LOGS_ENABLED", tt.logs)
+		t.Setenv("CFTM_AI_INTERVAL", tt.interval)
+		if c, err := Load(); err != nil || c.AIInterval != tt.want {
+			t.Errorf("logs %s, interval %q: %s (err %v), want %s", tt.logs, tt.interval, c.AIInterval, err, tt.want)
+		}
+	}
+}
+
 func TestPauseCanBeSwitchedOff(t *testing.T) {
 	for _, v := range []string{"0", "off"} {
 		setRequired(t)
@@ -204,5 +223,16 @@ func TestPauseCanBeSwitchedOff(t *testing.T) {
 		if err != nil || c.LogsPause != 0 {
 			t.Errorf("CFTM_LOGS_PAUSE=%s: pause = %s, error = %v, want 0", v, c.LogsPause, err)
 		}
+	}
+}
+
+// Settings that were removed may still be in somebody's environment.
+func TestRemovedSettingsAreIgnored(t *testing.T) {
+	setRequired(t)
+	for _, key := range []string{"CFTM_AI_MONTHLY_BUDGET", "CFTM_AI_PRICE_INPUT", "CFTM_AI_PRICE_OUTPUT"} {
+		t.Setenv(key, "anything")
+	}
+	if _, err := Load(); err != nil {
+		t.Errorf("Load() error = %v, want nil", err)
 	}
 }

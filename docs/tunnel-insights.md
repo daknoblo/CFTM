@@ -25,9 +25,9 @@ without logs, just with less to go on.
    - **Any OpenAI-compatible service**: `CFTM_AI_ENDPOINT`, `CFTM_AI_API_KEY`
      and `CFTM_AI_MODEL`. Plain `http` is accepted for a service in the local
      network only.
-4. Set `CFTM_AI_PRICE_INPUT` and `CFTM_AI_PRICE_OUTPUT` to the prices of the
-   model, so the monthly limit is counted correctly.
-5. Open a tunnel and press **Assess now**, or set `CFTM_AI_INTERVAL=24h`.
+4. That is all. Recorded tunnels are assessed after their first recording and then
+   every six hours if there is something new, see
+   [when a tunnel is assessed](#when-a-tunnel-is-assessed).
 
 All variables are listed in [configuration.md](configuration.md#tunnel-insights).
 
@@ -113,8 +113,10 @@ What that means in practice:
 
 The connectors of a tunnel are recorded in the same minutes, and tunnels take
 turns. With more than ten connectors some have to wait, which counts as a gap.
-The page shows which part of the last 24 hours was recorded and why the rest is
-missing: a planned pause, a refused token, a lost connection, or CFTM not running.
+The page says how much CFTM listens by plan, for example *5 of every 20 minutes*,
+and warns if more than half an hour of the last 24 is missing on top of that.
+**Details** shows when and why: a refused token, a lost connection, another log
+viewer, or CFTM not running. In the first six hours the page says *collecting*.
 A moment only counts as recorded if every connector that CFTM knows to have run
 then was listened to. A connector that came and went between two polls stays
 unnoticed.
@@ -153,6 +155,48 @@ patterns before sending them anywhere.
 Request headers and paths are not even decoded, and the level `debug`, at which
 `cloudflared` logs both, cannot be set.
 
+## Reading the page
+
+The light sums up a tunnel, and the words next to it say the same as the color:
+
+| Light | Meaning |
+| --- | --- |
+| *Needs action now* | a critical recommendation or finding is open |
+| *Worth a look* | a warning is open, the last check of a hostname failed, or visitors got errors in the last 24 hours that no recommendation covers |
+| *Collecting* | recording began less than six hours ago and nothing stands out so far |
+| *All good* | nothing above "info" is open |
+
+An assessment can be hours old. What CFTM noticed since, or what the model did not
+mention, is added below its sentence as *CFTM also sees*. Muted recommendations and
+findings do not count, and neither does a recommendation whose log messages have not
+occurred for 24 hours. A log message can be muted as well, which also mutes the
+recommendation about it. Ten or more failures a day that no model has judged are
+worth a look too.
+
+The color of a log message says what it means for visitors, not the level it was
+logged at: `cloudflared` logs a canceled request as an error, although it is usually
+harmless. A message that has not occurred for 24 hours turns gray. The trend shows
+one bar per hour; hours in which nobody listened are left blank.
+
+## When a tunnel is assessed
+
+With log recording and a model in place this happens by itself:
+
+- for the first time after the first complete recording of a tunnel,
+- then every `CFTM_AI_INTERVAL` (six hours by default, at least one), if something is
+  new since the last assessment. If not, it waits until something is.
+
+A change does not trigger an assessment early. The time is worked out from the
+stored assessments, so a restart neither resets it nor starts one. **Details** shows
+the interval and the next time. **Assess again** starts one by hand, which counts
+like any other. Within an hour it only does so if something is new. `CFTM_AI_INTERVAL=off` leaves it to that button, and so does running
+without log recording unless the variable is set. Tunnels that `CFTM_LOGS_TUNNELS`
+leaves out are only assessed by hand.
+
+If a request fails, CFTM tries again after 15 minutes, then waits twice as long each
+time, up to a day. Meanwhile the page keeps the last assessment that worked. If all
+problems are gone, CFTM says so itself instead of asking the model.
+
 ## How an assessment is made
 
 CFTM counts, dates and names the evidence. The model only explains and sorts:
@@ -173,7 +217,7 @@ CFTM counts, dates and names the evidence. The model only explains and sorts:
    model.
 
 Nothing is sent if there is nothing to assess or nothing has changed since the
-last time: new log messages, another finding, a check that started or stopped
+last time: new log messages, one that has stopped for 24 hours, another finding, a check that started or stopped
 failing, a status change, another version or another ingress rule. Assessments never trigger an action, and nothing in them can be
 clicked. A recommendation can be muted like a finding; it stays muted when the
 model words the same problem differently.
@@ -191,29 +235,16 @@ under a content security policy without foreign scripts. No list of
 dangerous commands is complete and a model can be wrong, so understand a step
 before you run it.
 
-### Cost
+### Size and number
 
-Each assessment is one request. The largest possible one is about 25 KB, a
-typical one 4 to 7 KB.
+Each assessment is one request. A typical one is 4 to 7 KB, the largest possible one
+about 25 KB, and the answer is limited by `CFTM_AI_MAX_OUTPUT_TOKENS`. The page
+shows the tokens each assessment took, as reported by the service.
 
-| | Input | Output | GPT-6 Luna ($0.10 / $0.50) | GPT-6.1 Sol ($2 / $10) |
-| --- | --- | --- | --- | --- |
-| Typical | 2,000 tokens | 2,500 tokens | $0.0015 | $0.03 |
-| Largest | 8,500 tokens | 6,000 tokens | $0.004 | $0.08 |
-
-*Cost = input tokens × input price + output tokens × output price.* The token
-figures are estimates from the size of the requests, and the output includes the
-reasoning of the model. The prices are those of December 2026 per million tokens;
-check the current ones. Three tunnels once a day with the typical figures of the
-second model come to about $2.60 a month.
-
-`CFTM_AI_MONTHLY_BUDGET` is a hard limit for what CFTM asks for. Before each
-request the most it can cost is booked, and the request is not sent if that would
-exceed the limit; afterwards the booking is corrected to the tokens the service
-reported. If a request fails in a way that may have been charged, such as a server
-error or a lost connection (but not a service that says it is overloaded), the full amount stays booked and it is not repeated. The limit is only as good as the configured prices, so the defaults
-($10 / $50) are deliberately high. It is no substitute for a budget alert at the
-provider.
+`CFTM_AI_MAX_PER_DAY` stops a loop that nobody notices: after that many requests in
+a day (UTC), failed ones included, nothing more is sent until the next. The page
+only mentions it when it is reached. A request is repeated only if the service
+turned it away because it was busy.
 
 ## What cannot be tested without a real account
 

@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,8 +24,14 @@ import (
 const (
 	// logSegments splits the last 24 hours into half-hour segments.
 	logSegments = 48
-	// overviewProblems is how many lines a tunnel gets on the overview.
-	overviewProblems = 3
+	// collectingFor is how long after the first recording there is too little to
+	// judge.
+	collectingFor = 6 * time.Hour
+	// notableGap is how much has to be missing before the top of the page says so.
+	notableGap = 30 * time.Minute
+	trendHours = 24
+	// notableTrouble is how many failures a day are worth a look without a model.
+	notableTrouble = 10
 	// shownRuns is how many assessments stay readable on the tunnel page.
 	shownRuns = 11
 )
@@ -64,23 +72,15 @@ func (s *Server) logTokenName() string {
 	return "CLOUDFLARE_API_TOKEN"
 }
 
-func money(amount float64) string {
-	if amount > 0 && amount < 0.01 {
-		return fmt.Sprintf("$%.4f", amount)
-	}
-	return fmt.Sprintf("$%.2f", amount)
-}
-
 // tunnelInsights assembles the insights section of a tunnel page.
-func (s *Server) tunnelInsights(ctx context.Context, t store.Tunnel) (web.Insights, error) {
+func (s *Server) tunnelInsights(ctx context.Context, snap snapshot, t store.Tunnel) (web.Insights, error) {
 	in := web.Insights{TunnelID: t.ID, Enabled: s.recorder != nil || s.insights != nil, AI: s.insightAI()}
 	if !in.Enabled {
 		return in, nil
 	}
 
-	now := time.Now()
 	var err error
-	if in.Logs, err = s.logRecording(ctx, t, now); err != nil {
+	if in.Logs, err = s.logRecording(ctx, snap, t); err != nil {
 		return in, err
 	}
 
@@ -88,12 +88,11 @@ func (s *Server) tunnelInsights(ctx context.Context, t store.Tunnel) (web.Insigh
 	if err != nil {
 		return in, fmt.Errorf("load assessments: %w", err)
 	}
-	ignored, err := s.store.IgnoredFindingSet(ctx)
-	if err != nil {
-		return in, fmt.Errorf("load muted recommendations: %w", err)
-	}
 	for i, run := range runs {
-		view := toWebRun(run, ignored)
+		view := toWebRun(run, snap.ignored)
+		if run.Status == store.InsightOK && in.Latest == nil {
+			markOver(view.Recommendations, in.Logs)
+		}
 		switch {
 		case in.Latest == nil && run.Status == store.InsightOK:
 			in.Latest = &view
@@ -103,21 +102,233 @@ func (s *Server) tunnelInsights(ctx context.Context, t store.Tunnel) (web.Insigh
 			in.Older = append(in.Older, view)
 		}
 	}
+	if s.insights == nil {
+		// What a model said before it was switched off is out of date by now.
+		in.Latest, in.Failed, in.Older = nil, nil, nil
+	}
+	in.State = s.insightState(ctx, snap, t, lastGood(runs), in.Logs)
 	in.Muted = s.mutedFor(ctx, t.ID, true)
 	if in.Status, err = s.insightStatus(ctx, t); err != nil {
 		return in, err
 	}
 
 	if s.insights != nil {
+		in.Schedule = web.InsightSchedule{Interval: s.insights.Config().Interval, Retry: in.Failed != nil}
+		if in.Schedule.Next, err = s.insights.Next(ctx, t); err != nil {
+			in.Schedule.Reason = err.Error()
+			if errors.Is(err, insights.ErrNotRecorded) {
+				in.Schedule.Reason = "after the first recording"
+			}
+		}
+		if in.Schedule.Next.Before(snap.now) {
+			in.Schedule.Next = time.Time{}
+		}
 		facts, err := s.insights.Facts(ctx, t.ID)
 		if err != nil {
 			return in, fmt.Errorf("prepare the assessment: %w", err)
 		}
 		if !facts.Empty() && in.AI.Ready {
-			in.Preview, in.PreviewCost = indent(facts.Payload), money(s.insights.Estimate(facts))
+			in.Preview = indent(facts.Payload)
 		}
 	}
 	return in, nil
+}
+
+// lastGood returns the newest assessment that worked.
+func lastGood(runs []store.InsightRun) *store.InsightRun {
+	for i := range runs {
+		if runs[i].Status == store.InsightOK {
+			return &runs[i]
+		}
+	}
+	return nil
+}
+
+// insightState sums up a tunnel: what the last assessment said, what CFTM found,
+// and what came up since. The assessment can be hours old, so it alone must not
+// turn the light green.
+func (s *Server) insightState(ctx context.Context, snap snapshot, t store.Tunnel, run *store.InsightRun, logs web.LogRecording) web.InsightState {
+	if s.insights == nil {
+		run = nil
+	}
+	var state web.InsightState
+	assessed := 0
+	var assessedProblems []insights.Recommendation
+	over := false
+	if run != nil {
+		assessedProblems = insights.Decode(*run)
+		recommendations := toWebRun(*run, snap.ignored).Recommendations
+		markOver(recommendations, logs)
+		for _, r := range recommendations {
+			if r.Over {
+				over = true
+				continue
+			}
+			state.Points = append(state.Points, web.InsightProblem{Urgency: r.Urgency, Text: r.Title})
+			state.Recommendations++
+		}
+		for _, p := range state.Points {
+			assessed = max(assessed, collector.Severity(p.Urgency).Rank())
+		}
+	}
+
+	// later is what the assessment has nothing to say about.
+	var later []web.InsightProblem
+	named := map[string]bool{}
+	for _, p := range logs.Patterns {
+		if p.Recent == 0 || p.Muted || patternAssessed(assessedProblems, p) {
+			continue
+		}
+		// What merely looks like trouble is for the model to judge, if it could.
+		judged := run != nil && run.Discarded == 0 && p.FirstSeen.Before(run.CreatedAt)
+		if p.Meaning != string(tunnellog.MeaningOutage) && (judged || p.Meaning != string(tunnellog.MeaningTrouble) || p.Recent < notableTrouble) {
+			continue
+		}
+		text := fmt.Sprintf("%s, logged %s times in 24 hours", strings.ToLower(p.Label), web.FormatCount(p.Recent))
+		if p.Hostname != "" {
+			text = p.Hostname + ": " + text
+			named[p.Hostname] = true
+		}
+		later = append(later, web.InsightProblem{Urgency: web.LevelWarning, Text: text})
+	}
+	for _, r := range snap.ingress[t.ID] {
+		host := strings.ToLower(r.Hostname)
+		probe, ok := snap.probes[r.Hostname]
+		if ok && s.probesCurrent(probe, snap.now) && probeClassRank(probe.Class) >= probeFailed && !named[host] && !outageAssessed(assessedProblems, host) && !outageMuted(snap.ignored, t.ID, host) {
+			named[host] = true
+			later = append(later, web.InsightProblem{Urgency: web.LevelWarning, Text: r.Hostname + ": the last check failed"})
+		}
+	}
+	if logs.Failing {
+		later = append(later, web.InsightProblem{Urgency: web.LevelWarning, Text: "The logs could not be recorded so far"})
+	}
+	state.Points = append(state.Points, later...)
+
+	findings := visibleFindings(s.findingsFor(ctx, snap, t), t.ID, snap.ignored)
+	state.Findings = len(findings)
+	for _, f := range findings {
+		text := f.Message
+		if f.Hostname != "" {
+			text = f.Hostname + ": " + text
+		}
+		state.Points = append(state.Points, web.InsightProblem{Urgency: string(f.Severity), Text: text})
+	}
+	sort.SliceStable(state.Points, func(i, j int) bool {
+		return collector.Severity(state.Points[i].Urgency).Rank() > collector.Severity(state.Points[j].Urgency).Rank()
+	})
+
+	state.Level = web.LevelOK
+	if len(state.Points) > 0 && state.Points[0].Urgency != string(collector.SeverityInfo) {
+		state.Level = state.Points[0].Urgency
+	} else if logs.Collecting {
+		state.Level = web.LevelCollecting
+	}
+
+	if run != nil {
+		state.Sentence = run.Assessment
+		if over && state.Recommendations == 0 {
+			state.Sentence = "What the last assessment found has not occurred for 24 hours."
+		} else if state.Sentence == "" {
+			state.Sentence = "The summary of the last assessment was dropped, because the data does not support it."
+		}
+		if len(later) > 0 {
+			state.Later = later[0].Text
+			if more := len(later) - 1; more > 0 {
+				state.Later += fmt.Sprintf(", and %d more", more)
+			}
+		} else if state.Level != web.LevelOK && collector.Severity(state.Level).Rank() > assessed {
+			// Say what makes the light worse than the assessment.
+			state.Later = state.Points[0].Text
+		}
+		return state
+	}
+	switch {
+	case state.Level == web.LevelCollecting:
+		state.Sentence = "Nothing stands out so far, but the recording has only just begun."
+	case state.Level != web.LevelOK:
+		state.Sentence = state.Points[0].Text + "."
+	case logs.Enabled && len(snap.connectors[t.ID]) == 0:
+		state.Sentence = "No connector is running, so there is nothing to record."
+	default:
+		state.Sentence = "Nothing stands out."
+	}
+	return state
+}
+
+// probesCurrent reports whether a check still says something about now.
+func (s *Server) probesCurrent(probe store.ProbeResult, now time.Time) bool {
+	return s.cfg.ProbeEnabled && now.Sub(probe.CheckedAt) <= 3*s.cfg.ProbeInterval
+}
+
+// patternAssessed reports whether a recommendation, muted or not, rests on this
+// log message.
+func patternAssessed(problems []insights.Recommendation, p web.LogPattern) bool {
+	for _, r := range problems {
+		for _, e := range r.Evidence {
+			if e.Kind == insights.KindLog && e.Hostname == p.Hostname && e.Service == p.Service && e.Text == p.Label+": "+p.Text {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// markOver marks the recommendations that rest on nothing but log messages which
+// have not occurred for a day, provided somebody listened. They go to the end.
+func markOver(list []web.Recommendation, logs web.LogRecording) {
+	if logs.Percent == 0 || logs.Missing > insights.Window/2 {
+		return
+	}
+	for i, r := range list {
+		over := len(r.Evidence) > 0
+		for _, e := range r.Evidence {
+			over = over && e.Kind == insights.KindLog && !slices.ContainsFunc(logs.Patterns, func(p web.LogPattern) bool {
+				return p.Recent > 0 && e.Hostname == p.Hostname && e.Service == p.Service && e.Text == p.Label+": "+p.Text
+			})
+		}
+		list[i].Over = over
+	}
+	slices.SortStableFunc(list, func(a, b web.Recommendation) int {
+		switch {
+		case a.Over == b.Over:
+			return 0
+		case a.Over:
+			return 1
+		}
+		return -1
+	})
+}
+
+// outageMuted reports whether the operator does not want to hear that the service
+// behind a hostname is down.
+func outageMuted(ignored map[store.FindingRef]bool, tunnelID, host string) bool {
+	for ref, muted := range ignored {
+		topic, ok := strings.CutPrefix(ref.Code, insights.MutePrefix)
+		if muted && ok && ref.TunnelID == tunnelID && ref.Hostname == host && (topic == insights.KindProbe || tunnellog.MeaningOf(topic) == tunnellog.MeaningOutage) {
+			return true
+		}
+	}
+	return false
+}
+
+// outageAssessed reports whether a recommendation, muted or not, is about the
+// service behind a hostname being down. Any other advice about the hostname does
+// not explain a failed check.
+func outageAssessed(problems []insights.Recommendation, host string) bool {
+	for _, r := range problems {
+		if !strings.EqualFold(r.Hostname, host) || r.Urgency == string(collector.SeverityInfo) {
+			continue
+		}
+		if tunnellog.MeaningOf(strings.TrimPrefix(r.Code, insights.MutePrefix)) == tunnellog.MeaningOutage {
+			return true
+		}
+		for _, e := range r.Evidence {
+			if e.Kind == insights.KindProbe {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) insightStatus(ctx context.Context, t store.Tunnel) (web.InsightStatus, error) {
@@ -140,7 +351,8 @@ func (s *Server) insightStatus(ctx context.Context, t store.Tunnel) (web.Insight
 	return out, nil
 }
 
-func (s *Server) logRecording(ctx context.Context, t store.Tunnel, now time.Time) (web.LogRecording, error) {
+func (s *Server) logRecording(ctx context.Context, snap snapshot, t store.Tunnel) (web.LogRecording, error) {
+	now := snap.now
 	if s.recorder == nil {
 		return web.LogRecording{}, nil
 	}
@@ -153,28 +365,72 @@ func (s *Server) logRecording(ctx context.Context, t store.Tunnel, now time.Time
 	if err != nil {
 		return out, err
 	}
-	out.Percent, out.Silent = coverage.Share*100, coverage.SilentShare*100
+	recording, err := s.store.LogRecording(ctx, t.ID, 0)
+	if err != nil {
+		return out, fmt.Errorf("load the first log session: %w", err)
+	}
+	began := recording.Began
+	out.Since = began
+	if out.Covered && !out.Forbidden && len(snap.connectors[t.ID]) > 0 {
+		out.Collecting = recording.Tried.IsZero() || now.Sub(recording.Tried) < collectingFor
+		out.Failing = began.IsZero() && !out.Collecting
+	}
+	out.Percent, out.Silent, out.Planned = coverage.Share*100, coverage.SilentShare*100, cfg.PlannedShare()*100
 	out.Lines, out.Bursts = coverage.Lines, coverage.Bursts
-	out.Segments = logSegmentsOf(coverage)
-	out.Gaps = groupGaps(coverage.Gaps)
+	missing := missingGaps(cfg, coverage, began)
+	out.Segments = logSegmentsOf(coverage, missing, began)
+	out.Gaps = groupGaps(cfg, coverage.Gaps, began)
+	for _, g := range missing {
+		out.Missing += g.To.Sub(g.From)
+	}
+	if out.Missing < notableGap {
+		out.Missing = 0
+	}
 
 	patterns, err := s.store.LogPatterns(ctx, t.ID, now.Add(-insights.Window))
 	if err != nil {
 		return out, fmt.Errorf("load log patterns: %w", err)
 	}
+	hours, err := s.store.LogPatternHours(ctx, t.ID, now.Add(-trendHours*time.Hour))
+	if err != nil {
+		return out, fmt.Errorf("load the trend of log patterns: %w", err)
+	}
+	heard := heardHours(coverage, now)
 	for _, p := range patterns {
 		label, explanation := tunnellog.Describe(p.Category)
 		out.Patterns = append(out.Patterns, web.LogPattern{
 			Label: label, Explanation: explanation, Level: p.Level, Text: p.Template, Hostname: p.Hostname, Service: p.Service,
 			Count: p.Count, Recent: p.Recent, FirstSeen: p.FirstSeen, LastSeen: p.LastSeen,
+			Code: insights.MuteCode(p), Muted: snap.ignored[store.FindingRef{Code: insights.MuteCode(p), TunnelID: t.ID, Hostname: p.Hostname}],
+			Meaning: string(tunnellog.MeaningOf(p.Category)), Trend: trendOf(hours[p.Fingerprint], heard, now),
 		})
 	}
+	web.SortPatterns(out.Patterns)
 	return out, nil
+}
+
+// heardHours returns for each hour of a trend whether anybody listened.
+func heardHours(c tunnellog.Coverage, now time.Time) []bool {
+	out := make([]bool, trendHours)
+	for i := range out {
+		from := now.Truncate(time.Hour).Add(time.Duration(i-trendHours+1) * time.Hour)
+		out[i] = partOf(c.Recorded, from, from.Add(time.Hour))+partOf(c.Silent, from, from.Add(time.Hour)) > 0
+	}
+	return out
+}
+
+func trendOf(counts map[int64]int, heard []bool, now time.Time) []web.TrendHour {
+	out := make([]web.TrendHour, trendHours)
+	for i := range out {
+		hour := now.Truncate(time.Hour).Add(time.Duration(i-trendHours+1) * time.Hour)
+		out[i] = web.TrendHour{Count: counts[hour.Unix()], Heard: heard[i]}
+	}
+	return out
 }
 
 func (s *Server) logCoverage(ctx context.Context, tunnelID string, now time.Time) (tunnellog.Coverage, error) {
 	since := now.Add(-insights.Window)
-	sessions, err := s.store.LogSessions(ctx, tunnelID, since)
+	sessions, err := s.store.LogSessions(ctx, tunnelID, since.Add(-s.recorder.Config().LongestPause()))
 	if err != nil {
 		return tunnellog.Coverage{}, fmt.Errorf("load log sessions: %w", err)
 	}
@@ -185,18 +441,41 @@ func (s *Server) logCoverage(ctx context.Context, tunnelID string, now time.Time
 	return tunnellog.CoverageOf(sessions, connectors, since, now), nil
 }
 
-func logSegmentsOf(c tunnellog.Coverage) []web.LogSegment {
+// missingGaps returns the gaps that are neither planned nor before the first
+// recording.
+func missingGaps(cfg tunnellog.Config, c tunnellog.Coverage, began time.Time) []tunnellog.Span {
+	var out []tunnellog.Span
+	for _, g := range c.Gaps {
+		if !cfg.PlannedGap(g) && !beforeRecording(g, began) {
+			out = append(out, g.Span)
+		}
+	}
+	return out
+}
+
+func beforeRecording(g tunnellog.Gap, began time.Time) bool {
+	return began.IsZero() || !g.To.After(began.Add(time.Second))
+}
+
+func logSegmentsOf(c tunnellog.Coverage, missing []tunnellog.Span, began time.Time) []web.LogSegment {
 	width := c.Window.To.Sub(c.Window.From) / logSegments
 	out := make([]web.LogSegment, 0, logSegments)
 	for i := range logSegments {
 		from := c.Window.From.Add(time.Duration(i) * width)
 		to := from.Add(width)
-		share, silent := partOf(c.Recorded, from, to), partOf(c.Silent, from, to)
-		label := from.UTC().Format("15:04") + " UTC · " + web.FormatShare(share*100) + " recorded"
-		if silent > 0 {
-			label += ", " + web.FormatShare(silent*100) + " silent and unconfirmed"
+		recorded, silent := partOf(c.Recorded, from, to), partOf(c.Silent, from, to)
+		segment := web.LogSegment{State: "recorded"}
+		text := "recorded as planned"
+		switch {
+		case began.IsZero() || to.Before(began):
+			segment.State, text = "", "before the first recording"
+		case partOf(missing, from, to) > 0.2:
+			segment.State, text = "missing", "partly or fully missing"
+		case silent > recorded:
+			segment.State, text = "silent", "open, but silent and unconfirmed"
 		}
-		out = append(out, web.LogSegment{Share: share, Silent: silent, Label: label})
+		segment.Label = from.UTC().Format("15:04") + " UTC · " + text
+		out = append(out, segment)
 	}
 	return out
 }
@@ -219,19 +498,24 @@ func partOf(spans []tunnellog.Span, from, to time.Time) float64 {
 	return float64(covered) / float64(to.Sub(from))
 }
 
-func groupGaps(gaps []tunnellog.Gap) []web.LogGap {
+// groupGaps adds up the gaps by reason, the longest first.
+func groupGaps(cfg tunnellog.Config, gaps []tunnellog.Gap, began time.Time) []web.LogGap {
 	var out []web.LogGap
 	index := map[string]int{}
 	for _, g := range gaps {
-		reason := g.Reason
-		if reason == "" {
+		if beforeRecording(g, began) {
+			continue
+		}
+		reason, planned := g.Reason, cfg.PlannedGap(g)
+		if reason == "" || !planned && cfg.PlannedGap(tunnellog.Gap{Reason: reason}) {
+			// A pause that never ended: whatever stopped the recording left no note.
 			reason = "not recorded"
 		}
 		i, ok := index[reason]
 		if !ok {
 			i = len(out)
 			index[reason] = i
-			out = append(out, web.LogGap{Reason: reason})
+			out = append(out, web.LogGap{Reason: reason, Planned: planned})
 		}
 		out[i].Count++
 		out[i].Total += g.To.Sub(g.From)
@@ -245,7 +529,6 @@ func toWebRun(run store.InsightRun, ignored map[store.FindingRef]bool) web.Insig
 		CreatedAt: run.CreatedAt, Trigger: run.Trigger, Model: run.Model, Error: run.Error, Assessment: run.Assessment,
 		Discarded: run.Discarded, Lines: run.LogLines, Patterns: run.LogPatterns, Since: run.DataSince, Percent: run.Coverage * 100,
 		Tokens:  fmt.Sprintf("%s tokens in, %s out", web.FormatCount(run.InputTokens), web.FormatCount(run.OutputTokens)),
-		Cost:    "about " + money(float64(run.CostMicros)/1e6),
 		Payload: indent(run.Payload),
 	}
 	for _, r := range insights.Decode(run) {
@@ -256,7 +539,7 @@ func toWebRun(run store.InsightRun, ignored map[store.FindingRef]bool) web.Insig
 		view := web.Recommendation{Code: r.Code, Hostname: r.Hostname, Urgency: r.Urgency, Title: r.Title, Cause: r.Cause, NextStep: r.NextStep}
 		for _, e := range r.Evidence {
 			view.Evidence = append(view.Evidence, web.InsightEvidence{
-				Text: e.Text, Hostname: e.Hostname, Service: e.Service, Count: e.Count, Recent: e.Recent,
+				Kind: e.Kind, Text: e.Text, Hostname: e.Hostname, Service: e.Service, Count: e.Count, Recent: e.Recent,
 				FirstSeen: e.FirstSeen, LastSeen: e.LastSeen,
 			})
 		}
@@ -285,12 +568,11 @@ func (s *Server) InsightsPage(ctx context.Context) (web.InsightsPage, error) {
 	}
 	if s.insights != nil {
 		cfg := s.insights.Config()
-		budget, err := s.insights.Budget(ctx)
-		if err != nil {
-			return page, err
+		if page.LimitReached, err = s.insights.LimitReached(ctx); err != nil {
+			return page, fmt.Errorf("count today's assessments: %w", err)
 		}
 		page.Interval, page.Names = cfg.Interval, cfg.SendHostnames
-		page.Spent, page.Limit = money(budget.Spent), money(budget.Limit)
+		page.MaxPerDay = cfg.MaxPerDay
 		page.Models, page.Instructions = s.insights.AI().Models(), insights.Instructions()
 	}
 
@@ -302,59 +584,29 @@ func (s *Server) InsightsPage(ctx context.Context) (web.InsightsPage, error) {
 		page.Tunnels = append(page.Tunnels, row)
 	}
 	sort.SliceStable(page.Tunnels, func(i, j int) bool {
-		return collector.Severity(page.Tunnels[i].Urgency).Rank() > collector.Severity(page.Tunnels[j].Urgency).Rank()
+		return web.LevelRank(page.Tunnels[i].State.Level) < web.LevelRank(page.Tunnels[j].State.Level)
 	})
 	return page, nil
 }
 
 func (s *Server) insightTunnel(ctx context.Context, snap snapshot, t store.Tunnel) (web.InsightTunnel, error) {
 	row := web.InsightTunnel{ID: t.ID, Name: t.Name, Status: t.Status}
-
-	runs, err := s.store.InsightRuns(ctx, t.ID, shownRuns)
+	runs, err := s.store.InsightRuns(ctx, t.ID, 1)
 	if err != nil {
 		return row, fmt.Errorf("load assessments: %w", err)
 	}
-	var problems []web.InsightProblem
-	for _, run := range runs {
-		if s.insights == nil || run.Status != store.InsightOK {
-			continue
-		}
+	logs, err := s.logRecording(ctx, snap, t)
+	if err != nil {
+		return row, err
+	}
+	run := lastGood(runs)
+	if run != nil {
 		row.Assessed = run.CreatedAt
-		for _, r := range toWebRun(run, snap.ignored).Recommendations {
-			problems = append(problems, web.InsightProblem{Urgency: r.Urgency, Text: r.Title, Source: "AI"})
-		}
-		break
 	}
-	for _, f := range visibleFindings(s.findingsFor(ctx, snap, t), t.ID, snap.ignored) {
-		text := f.Message
-		if f.Hostname != "" {
-			text = f.Hostname + ": " + text
-		}
-		problems = append(problems, web.InsightProblem{Urgency: string(f.Severity), Text: text, Source: "CFTM"})
-	}
-	sort.SliceStable(problems, func(i, j int) bool {
-		return collector.Severity(problems[i].Urgency).Rank() > collector.Severity(problems[j].Urgency).Rank()
-	})
-	if len(problems) > 0 {
-		row.Urgency = problems[0].Urgency
-	}
-	row.More = max(len(problems)-overviewProblems, 0)
-	row.Problems = problems[:min(len(problems), overviewProblems)]
-
-	if s.recorder != nil {
-		row.Covered = s.recorder.Covers(t.Name)
-		coverage, err := s.logCoverage(ctx, t.ID, snap.now)
-		if err != nil {
-			return row, err
-		}
-		row.Percent, row.Silent = coverage.Share*100, coverage.SilentShare*100
-		patterns, err := s.store.LogPatterns(ctx, t.ID, snap.now.Add(-insights.Window))
-		if err != nil {
-			return row, fmt.Errorf("load log patterns: %w", err)
-		}
-		for _, p := range patterns {
-			row.Errors += p.Recent
-		}
+	row.State = s.insightState(ctx, snap, t, run, logs)
+	row.Covered, row.Missing = logs.Covered, logs.Missing
+	for _, p := range logs.Patterns {
+		row.Messages += p.Recent
 	}
 	return row, nil
 }
@@ -388,7 +640,7 @@ func (s *Server) handlePartialInsights(w http.ResponseWriter, r *http.Request) {
 	if shown, err := strconv.ParseInt(r.URL.Query().Get("run"), 10, 64); err == nil && shown != status.LatestID {
 		w.Header().Set("HX-Refresh", "true")
 	}
-	s.render(w, r, web.InsightStatusBar(status))
+	s.render(w, r, web.InsightStatusUpdate(status))
 }
 
 // handleAssess queues an assessment of one tunnel.

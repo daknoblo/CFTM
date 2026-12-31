@@ -4,11 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
-	"math"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -18,7 +15,17 @@ import (
 	"github.com/daknoblo/CFTM/internal/tunnellog"
 )
 
-const scheduleCheck = 5 * time.Minute
+const (
+	scheduleCheck = 5 * time.Minute
+	// After a failure the next attempt waits this long, then twice as long each
+	// time up to the longest.
+	firstRetry   = 15 * time.Minute
+	longestRetry = 24 * time.Hour
+	// repeatByHand is how long the button refuses to send the same data again.
+	repeatByHand = time.Hour
+	// countedFailures is how many failures in a row it takes to get there.
+	countedFailures = 8
+)
 
 // Triggers of an assessment.
 const (
@@ -32,18 +39,21 @@ var (
 	ErrRunning     = errors.New("an assessment of this tunnel is already running")
 	ErrNothing     = errors.New("there is nothing to assess: no log messages, findings or failed checks")
 	ErrNothingNew  = errors.New("nothing has changed since the last assessment")
-	ErrBudget      = errors.New("the monthly cost limit does not allow another assessment")
+	ErrDailyLimit  = errors.New("the limit of assessments per day is reached (CFTM_AI_MAX_PER_DAY), more are possible after midnight UTC")
+	ErrNoSchedule  = errors.New("assessments only start by hand")
+	ErrNotCovered  = errors.New("the logs of this tunnel are not recorded")
+	ErrNotRecorded = errors.New("nothing was recorded yet")
 	ErrUnknown     = errors.New("unknown tunnel")
 	errUnavailable = errors.New("not running")
 )
 
 // Config controls assessments.
 type Config struct {
-	// Interval between scheduled assessments, 0 for none.
+	// Interval between two assessments, 0 for none on schedule.
 	Interval time.Duration
-	// MonthlyBudget and the prices per million tokens share one currency.
-	MonthlyBudget, PriceInput, PriceOutput float64
-	SendHostnames                          bool
+	// MaxPerDay stops a loop that nobody notices.
+	MaxPerDay     int
+	SendHostnames bool
 	// LogRetention is the age beyond which log patterns are ignored.
 	LogRetention time.Duration
 }
@@ -65,6 +75,8 @@ type Service struct {
 	logs *tunnellog.Recorder
 
 	jobs chan job
+	// lastQueued is only used by schedule.
+	lastQueued string
 
 	mu      sync.Mutex
 	source  Source
@@ -153,7 +165,7 @@ func (s *Service) Run(ctx context.Context) {
 			err := s.Assess(ctx, j.tunnelID, j.trigger, time.Now())
 			s.mu.Lock()
 			delete(s.running, j.tunnelID)
-			if err != nil && (j.trigger == TriggerManual || errors.Is(err, ErrBudget)) {
+			if err != nil && (j.trigger == TriggerManual || errors.Is(err, ErrDailyLimit)) {
 				s.notes[j.tunnelID] = Note{Text: err.Error(), At: time.Now()}
 			}
 			s.mu.Unlock()
@@ -164,26 +176,77 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 
-// schedule queues the tunnels whose last assessment is older than the interval.
+// schedule queues the tunnels that are due.
 func (s *Service) schedule(ctx context.Context) {
 	tunnels, err := s.store.Tunnels(ctx)
 	if err != nil {
 		s.log.Warn("reading tunnels for the assessment failed", "err", err)
 		return
 	}
+	// Go on where the last round stopped, or the first tunnels would fill the queue
+	// every time.
+	if i := slices.IndexFunc(tunnels, func(t store.Tunnel) bool { return t.ID == s.lastQueued }); i >= 0 {
+		tunnels = slices.Concat(tunnels[i+1:], tunnels[:i+1])
+	}
 	for _, t := range tunnels {
-		runs, err := s.store.InsightRuns(ctx, t.ID, 1)
+		at, err := s.Next(ctx, t)
 		if err != nil {
-			s.log.Warn("reading the last assessment failed", "tunnel", t.ID, "err", err)
+			s.log.Debug("no assessment scheduled", "tunnel", t.ID, "reason", err)
 			continue
 		}
-		if len(runs) == 1 && time.Since(runs[0].CreatedAt) < s.cfg.Interval {
+		if at.After(time.Now()) {
 			continue
 		}
 		if err := s.Start(t.ID, TriggerSchedule); err != nil {
 			s.log.Debug("scheduled assessment skipped", "tunnel", t.ID, "reason", err)
+			if errors.Is(err, errUnavailable) {
+				return
+			}
+			continue
 		}
+		s.lastQueued = t.ID
 	}
+}
+
+// Next returns from when on a tunnel is assessed again, if there is something new
+// by then. It only looks at what is stored, so a restart changes nothing. The
+// error says why there is no such time.
+func (s *Service) Next(ctx context.Context, t store.Tunnel) (time.Time, error) {
+	if s.cfg.Interval == 0 {
+		return time.Time{}, ErrNoSchedule
+	}
+	if s.logs != nil && !s.logs.Covers(t.Name) {
+		return time.Time{}, ErrNotCovered
+	}
+	runs, err := s.store.InsightRuns(ctx, t.ID, countedFailures)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if len(runs) == 0 {
+		if s.logs == nil {
+			return time.Time{}, nil
+		}
+		recording, err := s.store.LogRecording(ctx, t.ID, s.logs.Config().Session/2)
+		if err == nil && recording.Completed.IsZero() {
+			err = ErrNotRecorded
+		}
+		return recording.Completed, err
+	}
+	if runs[0].CreatedAt.After(time.Now().Add(time.Hour)) {
+		// The clock was wrong. Waiting for that time could take years.
+		return time.Time{}, nil
+	}
+	failures := 0
+	for _, run := range runs {
+		if run.Status == store.InsightOK {
+			break
+		}
+		failures++
+	}
+	if failures == 0 {
+		return runs[0].CreatedAt.Add(s.cfg.Interval), nil
+	}
+	return runs[0].CreatedAt.Add(min(firstRetry<<(failures-1), longestRetry)), nil
 }
 
 // Facts gathers what would be sent for a tunnel right now.
@@ -197,6 +260,9 @@ func (s *Service) Facts(ctx context.Context, tunnelID string) (Facts, error) {
 
 func (s *Service) gather(ctx context.Context, tunnelID string, now time.Time) (Input, error) {
 	in := Input{Now: now, SendHostnames: s.cfg.SendHostnames, LogsEnabled: s.logs != nil}
+	if s.logs != nil {
+		in.PlannedShare = s.logs.Config().PlannedShare()
+	}
 	var found bool
 	var err error
 	if in.Tunnel, found, err = s.store.Tunnel(ctx, tunnelID); err != nil {
@@ -221,7 +287,11 @@ func (s *Service) gather(ctx context.Context, tunnelID string, now time.Time) (I
 	in.Patterns = slices.DeleteFunc(in.Patterns, func(p store.LogPattern) bool {
 		return s.cfg.LogRetention > 0 && now.Sub(p.LastSeen) > s.cfg.LogRetention
 	})
-	sessions, err := s.store.LogSessions(ctx, tunnelID, since)
+	reach := since
+	if s.logs != nil {
+		reach = since.Add(-s.logs.Config().LongestPause())
+	}
+	sessions, err := s.store.LogSessions(ctx, tunnelID, reach)
 	if err != nil {
 		return in, err
 	}
@@ -262,54 +332,50 @@ func (s *Service) Assess(ctx context.Context, tunnelID, trigger string, now time
 		return err
 	}
 	facts := Build(in)
-	if facts.Empty() {
-		return ErrNothing
-	}
 	digest := facts.Digest + "/" + s.ai.Configured()
 	previous, err := s.store.InsightRuns(ctx, tunnelID, 1)
 	if err != nil {
 		return err
 	}
-	// After a failure the same data may be sent again by hand, but not on
-	// schedule: a permanent error must not cost money every time.
-	if len(previous) == 1 && previous[0].Digest == digest &&
-		(previous[0].Status == store.InsightOK || trigger == TriggerSchedule) {
+	if facts.Empty() {
+		// Without this the last assessment, or a failure, would stay up for good.
+		if len(previous) == 0 || previous[0].Status == store.InsightOK && previous[0].Model == "" {
+			return ErrNothing
+		}
+		return s.store.AddInsightRun(ctx, store.InsightRun{
+			TunnelID: tunnelID, CreatedAt: in.Now, Trigger: trigger, Status: store.InsightOK, Digest: digest,
+			DataSince: facts.Since, Coverage: in.Coverage.Share,
+			Assessment: "Nothing stands out: no log messages, findings or failed checks are left.",
+		})
+	}
+	// After a failure the same data may be sent again. By hand it also may after a
+	// while: that a message did not come back is worth asking about.
+	if len(previous) > 0 && previous[0].Digest == digest && previous[0].Status == store.InsightOK &&
+		(trigger != TriggerManual || now.Sub(previous[0].CreatedAt) < repeatByHand) {
 		return ErrNothingNew
 	}
 
-	month := in.Now.UTC().Format("2006-01")
-	reserved := s.worstCase(facts)
-	ok, err := s.store.ReserveSpending(ctx, month, reserved, micros(s.cfg.MonthlyBudget))
+	ok, err := s.store.ReserveInsightRun(ctx, today(in.Now), s.cfg.MaxPerDay)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		return ErrBudget
+		return ErrDailyLimit
 	}
 
 	answer, askErr := s.ai.Ask(ctx, ai.Question{System: systemPrompt, User: facts.Payload, Schema: answerSchema()})
 
-	// What was spent is spent, even if CFTM is being stopped.
+	// The outcome is worth keeping even if CFTM is being stopped.
 	ctx = context.WithoutCancel(ctx)
-	cost := reserved
-	switch {
-	case answer.Metered:
-		cost = s.cost(answer.InputTokens, answer.OutputTokens)
-	case askErr != nil && !errors.Is(askErr, ai.ErrMaybeBilled):
-		cost = 0
-	}
-	if err := s.store.AdjustSpending(ctx, month, cost-reserved); err != nil {
-		s.log.Error("booking the cost of an assessment failed", "err", err)
-	}
 
 	run := store.InsightRun{
 		TunnelID: tunnelID, CreatedAt: in.Now, Trigger: trigger, Model: answer.Model, Status: store.InsightOK,
 		Payload: facts.Payload, Digest: digest, LogLines: facts.Lines, LogPatterns: facts.Patterns,
 		DataSince: facts.Since, Coverage: in.Coverage.Share,
-		InputTokens: answer.InputTokens, OutputTokens: answer.OutputTokens, CostMicros: cost,
+		InputTokens: answer.InputTokens, OutputTokens: answer.OutputTokens,
 	}
 	if askErr != nil {
-		run.Status, run.Error = store.InsightFailed, describe(askErr)
+		run.Status, run.Error = store.InsightFailed, askErr.Error()
 		s.log.Warn("assessment failed", "tunnel", tunnelID, "model", answer.Model, "reason", run.Error)
 		return s.store.AddInsightRun(ctx, run)
 	}
@@ -327,11 +393,6 @@ func (s *Service) Assess(ctx context.Context, tunnelID, trigger string, now time
 	return s.store.AddInsightRun(ctx, run)
 }
 
-// describe drops the marker that is only meant for the accounting.
-func describe(err error) string {
-	return strings.ReplaceAll(strings.ReplaceAll(err.Error(), "\n"+ai.ErrMaybeBilled.Error(), ""), "\n", "; ")
-}
-
 // Decode reads the recommendations of a stored assessment.
 func Decode(run store.InsightRun) []Recommendation {
 	var out []Recommendation
@@ -341,35 +402,10 @@ func Decode(run store.InsightRun) []Recommendation {
 	return out
 }
 
-// Estimate returns the largest amount one assessment of the facts can cost.
-func (s *Service) Estimate(facts Facts) float64 { return float64(s.worstCase(facts)) / 1e6 }
+func today(now time.Time) string { return now.UTC().Format(time.DateOnly) }
 
-// worstCase assumes two bytes per input token, which JSON does not reach, and an
-// answer that uses the whole limit.
-func (s *Service) worstCase(facts Facts) int64 {
-	schema, _ := json.Marshal(answerSchema())
-	return s.cost((len(systemPrompt)+len(schema)+len(facts.Payload))/2, s.ai.MaxOutputTokens())
-}
-
-// cost is in millionths of the currency, which prices per million tokens make
-// the number of tokens times the price.
-func (s *Service) cost(input, output int) int64 {
-	return int64(math.Ceil(float64(input)*s.cfg.PriceInput + float64(output)*s.cfg.PriceOutput))
-}
-
-func micros(amount float64) int64 { return int64(math.Round(amount * 1e6)) }
-
-// Budget is what was spent this month.
-type Budget struct {
-	Spent, Limit float64
-	Runs         int
-}
-
-// Budget returns the spending of the current month.
-func (s *Service) Budget(ctx context.Context) (Budget, error) {
-	spent, runs, err := s.store.Spending(ctx, time.Now().UTC().Format("2006-01"))
-	if err != nil {
-		return Budget{}, fmt.Errorf("reading the spending: %w", err)
-	}
-	return Budget{Spent: float64(spent) / 1e6, Limit: s.cfg.MonthlyBudget, Runs: runs}, nil
+// LimitReached reports whether today's assessments are used up.
+func (s *Service) LimitReached(ctx context.Context) (bool, error) {
+	runs, err := s.store.InsightRunsOn(ctx, today(time.Now()))
+	return runs >= s.cfg.MaxPerDay, err
 }

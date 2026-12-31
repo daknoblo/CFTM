@@ -54,7 +54,7 @@ func TestAskAdaptsToTheModel(t *testing.T) {
 			_, _ = io.WriteString(w, okAnswer)
 		}
 	})
-	if err != nil || got.Text != "{}" || got.InputTokens != 10 || got.OutputTokens != 5 || !got.Metered {
+	if err != nil || got.Text != "{}" || got.InputTokens != 10 || got.OutputTokens != 5 {
 		t.Errorf("Ask() = %+v, %v, want the answer with its tokens", got, err)
 	}
 	if len(paths) != 3 || paths[0] != "/v1/chat/completions" {
@@ -92,27 +92,26 @@ func TestAskFailures(t *testing.T) {
 		name    string
 		handler http.HandlerFunc
 		want    error
-		billed  bool
 		tokens  int
 	}{
-		{"denied", answer(401, `hidden details`), ErrDenied, false, 0},
-		{"unknown model", answer(404, ``), ErrModel, false, 0},
-		{"busy", answer(429, ``), ErrBusy, false, 0},
-		{"rejected", answer(400, `{"error":{"code":"content_filter"}}`), ErrRefused, false, 0},
-		{"gateway gave up", answer(504, ``), ErrUnavailable, true, 0},
-		{"overloaded", answer(503, ``), ErrBusy, false, 0},
-		{"server error", answer(500, ``), ErrUnavailable, true, 0},
-		{"proxy timeout", answer(524, ``), ErrUnavailable, true, 0},
-		{"connection lost", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, ErrUnavailable, true, 0},
-		{"not json", answer(200, `<html>`), ErrUnavailable, true, 0},
-		{"no output limit", answer(400, `{"error":{"message":"max_completion_tokens and max_tokens are unknown"}}`), ErrLimit, false, 0},
-		{"cut off", answer(200, `{"choices":[{"finish_reason":"length","message":{"content":"{"}}],"usage":{"prompt_tokens":10,"completion_tokens":100}}`), ErrTruncated, false, 110},
+		{"denied", answer(401, `hidden details`), ErrDenied, 0},
+		{"unknown model", answer(404, ``), ErrModel, 0},
+		{"busy", answer(429, ``), ErrBusy, 0},
+		{"rejected", answer(400, `{"error":{"code":"content_filter"}}`), ErrRefused, 0},
+		{"gateway gave up", answer(504, ``), ErrUnavailable, 0},
+		{"overloaded", answer(503, ``), ErrBusy, 0},
+		{"server error", answer(500, ``), ErrUnavailable, 0},
+		{"proxy timeout", answer(524, ``), ErrUnavailable, 0},
+		{"connection lost", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, ErrUnavailable, 0},
+		{"not json", answer(200, `<html>`), ErrUnavailable, 0},
+		{"no output limit", answer(400, `{"error":{"message":"max_completion_tokens and max_tokens are unknown"}}`), ErrLimit, 0},
+		{"cut off", answer(200, `{"choices":[{"finish_reason":"length","message":{"content":"{"}}],"usage":{"prompt_tokens":10,"completion_tokens":100}}`), ErrTruncated, 110},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := ask(t, tt.handler)
-			if !errors.Is(err, tt.want) || errors.Is(err, ErrMaybeBilled) != tt.billed {
-				t.Errorf("error = %v, want %v, possibly billed %v", err, tt.want, tt.billed)
+			if !errors.Is(err, tt.want) {
+				t.Errorf("error = %v, want %v", err, tt.want)
 			}
 			if err != nil && (strings.Contains(err.Error(), "hidden") || strings.Contains(err.Error(), "127.0.0.1")) {
 				t.Errorf("error %q repeats the answer, the key or the address", err)
@@ -124,7 +123,7 @@ func TestAskFailures(t *testing.T) {
 	}
 }
 
-func TestAskRepeatsOnlyWhatWasNotCharged(t *testing.T) {
+func TestAskRepeatsOnlyWhatWasTurnedAway(t *testing.T) {
 	for status, want := range map[int]int{429: maxAttempts, 500: 1, 502: 1, 503: 1} {
 		requests := 0
 		_, err := ask(t, func(w http.ResponseWriter, _ *http.Request) { requests++; w.WriteHeader(status) })

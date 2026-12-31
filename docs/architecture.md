@@ -8,7 +8,7 @@ internal/
   prober            end-to-end HTTP checks and result classification
   tunnellog         log sessions per connector, patterns, recorded time
   scrub             removes personal data and credentials from log text
-  insights          facts, prompt, answer checks, cost limit, schedule
+  insights          facts, prompt, answer checks, daily limit, schedule
   ai                one question to a model, Azure or OpenAI-compatible
   foundry           finds Azure deployments, shared with other projects
   fakeedge          scripted log server for tests and the demo

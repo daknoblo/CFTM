@@ -1,9 +1,9 @@
 package insights
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -57,10 +57,10 @@ func newFixture(t *testing.T, cfg Config, reply func(n int) (int, string)) *fixt
 	if _, err := f.st.ReplaceIngress(t.Context(), testTunnel, testInput().Ingress, now); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.MonthlyBudget == 0 {
-		cfg.MonthlyBudget = 1
+	if cfg.MaxPerDay == 0 {
+		cfg.MaxPerDay = 100
 	}
-	cfg.PriceInput, cfg.PriceOutput, cfg.SendHostnames = 10, 50, true
+	cfg.SendHostnames = true
 	f.svc = New(client, f.st, nil, cfg, log)
 	return f
 }
@@ -113,12 +113,8 @@ func TestAssessStoresACheckedResult(t *testing.T) {
 	if e := recs[0].Evidence[0]; e.Count != 2 || e.FirstSeen.IsZero() || !strings.Contains(e.Text, "connection refused") {
 		t.Errorf("evidence = %+v, want the counted message", e)
 	}
-	// 1000 tokens at 10 and 200 at 50 per million.
-	if run.CostMicros != 20000 {
-		t.Errorf("cost = %d, want 20000", run.CostMicros)
-	}
-	if b, _ := f.svc.Budget(t.Context()); b.Spent != 0.02 {
-		t.Errorf("spent = %v, want 0.02: the reservation must be corrected", b.Spent)
+	if run.InputTokens != 1000 || run.OutputTokens != 200 {
+		t.Errorf("tokens = %d and %d, want 1000 and 200", run.InputTokens, run.OutputTokens)
 	}
 	var sent struct {
 		Messages []struct{ Content string }
@@ -177,12 +173,10 @@ func TestAssessRecordsFailures(t *testing.T) {
 		name   string
 		status int
 		answer string
-		cost   func(int64) bool
 	}{
-		{"broken answer", 200, reply(`{"assessment":`, 1000, 200), func(c int64) bool { return c == 20000 }},
-		{"denied", 401, `{"error":{"message":"hidden-key is wrong"}}`, func(c int64) bool { return c == 0 }},
-		// Nobody knows what this cost, so the reservation stays.
-		{"unreadable", 200, `<html>`, func(c int64) bool { return c > 20000 }},
+		{"broken answer", 200, reply(`{"assessment":`, 1000, 200)},
+		{"denied", 401, `{"error":{"message":"hidden-key is wrong"}}`},
+		{"unreadable", 200, `<html>`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -195,48 +189,222 @@ func TestAssessRecordsFailures(t *testing.T) {
 			if run.Status != store.InsightFailed || run.Error == "" || run.Recommendations != "" || strings.Contains(run.Error, "hidden") {
 				t.Errorf("run = %+v, want a failure without details of the service", run)
 			}
-			if spent, _, _ := f.st.Spending(t.Context(), time.Now().UTC().Format("2006-01")); !tt.cost(spent) || spent != run.CostMicros {
-				t.Errorf("booked = %d, run cost = %d", spent, run.CostMicros)
-			}
-			// The schedule must not pay for the same failure again.
-			if err := f.svc.Assess(t.Context(), testTunnel, TriggerSchedule, time.Now()); !errors.Is(err, ErrNothingNew) {
-				t.Errorf("scheduled again: error = %v, want nothing new", err)
-			}
 		})
 	}
 }
 
-func TestBudgetIsNeverExceeded(t *testing.T) {
-	// The service claims the model used everything it was allowed to.
-	f := newFixture(t, Config{MonthlyBudget: 0.2}, func(int) (int, string) { return 200, reply(soundAnswer, 2000, 1000) })
-	refused := 0
-	for range 10 {
+func TestDailyLimit(t *testing.T) {
+	f := newFixture(t, Config{MaxPerDay: 3}, func(int) (int, string) { return 500, "" })
+	now := time.Now()
+	assess := func(at time.Time) error {
 		f.log(t, refusedLine)
-		if err := f.svc.Assess(t.Context(), testTunnel, TriggerManual, time.Now()); errors.Is(err, ErrBudget) {
-			refused++
-		} else if err != nil {
-			t.Fatal(err)
+		return f.svc.Assess(t.Context(), testTunnel, TriggerManual, at)
+	}
+	for i := range 5 {
+		// Failed requests count as well: a loop of failures is still a loop.
+		if err := assess(now); errors.Is(err, ErrDailyLimit) != (i >= 3) {
+			t.Errorf("request %d: error = %v", i+1, err)
 		}
 	}
-	b, err := f.svc.Budget(t.Context())
-	if err != nil || b.Spent > b.Limit || refused == 0 || f.requests.Load() == 0 {
-		t.Errorf("spent %v of %v with %d requests and %d refusals (err %v), want the limit to hold", b.Spent, b.Limit, f.requests.Load(), refused, err)
+	if reached, err := f.svc.LimitReached(t.Context()); !reached || err != nil || f.requests.Load() != 3 {
+		t.Errorf("reached = %v (err %v) after %d requests, want the limit after 3", reached, err, f.requests.Load())
+	}
+	if err := assess(now.Add(24 * time.Hour)); err != nil {
+		t.Errorf("next day: error = %v, want nil", err)
 	}
 }
 
-func TestScheduleRunsOncePerInterval(t *testing.T) {
-	f := newFixture(t, Config{Interval: 20 * time.Millisecond}, func(int) (int, string) { return 200, reply(soundAnswer, 1, 1) })
-	f.log(t, refusedLine)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); f.svc.Run(ctx) }()
-	time.Sleep(300 * time.Millisecond)
-	cancel()
-	<-done
-	if got := f.requests.Load(); got != 1 {
-		t.Errorf("requests = %d, want 1: without new data nothing is sent again", got)
+func (f *fixture) next(t *testing.T) (time.Time, error) {
+	t.Helper()
+	tunnel, _, err := f.st.Tunnel(t.Context(), testTunnel)
+	if err != nil {
+		t.Fatal(err)
 	}
+	return f.svc.Next(t.Context(), tunnel)
+}
+
+func TestScheduleKeepsItsInterval(t *testing.T) {
+	const interval = 6 * time.Hour
+	f := newFixture(t, Config{Interval: interval}, func(int) (int, string) { return 200, reply(soundAnswer, 1, 1) })
+	f.log(t, refusedLine)
+	f.svc.logs = tunnellog.NewRecorder(nil, f.st, tunnellog.Config{Session: time.Minute}, nil, slog.New(slog.DiscardHandler))
+
+	// Nothing is assessed before the first recording is complete.
+	began := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	session := store.LogSession{TunnelID: testTunnel, StartedAt: began, EndedAt: began.Add(time.Minute)}
+	var err error
+	if session.ID, err = f.st.StartLogSession(t.Context(), session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.next(t); !errors.Is(err, ErrNotRecorded) {
+		t.Errorf("during the first recording: error = %v, want %v", err, ErrNotRecorded)
+	}
+	session.EndReason, session.EndedAt = "stopped", began.Add(3*time.Second)
+	if err := f.st.UpdateLogSession(t.Context(), session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.next(t); !errors.Is(err, ErrNotRecorded) {
+		t.Errorf("after a restart in the first seconds: error = %v, want %v", err, ErrNotRecorded)
+	}
+	session.EndReason, session.EndedAt = "planned", began.Add(time.Minute)
+	if err := f.st.UpdateLogSession(t.Context(), session); err != nil {
+		t.Fatal(err)
+	}
+	if at, err := f.next(t); err != nil || at.After(time.Now()) {
+		t.Errorf("after the first recording: %s, %v, want it to be due", at, err)
+	}
+
+	run := func() {
+		t.Helper()
+		// Like after a restart: nothing but the database is left.
+		f.svc = New(f.svc.ai, f.st, f.svc.logs, f.svc.cfg, f.svc.log)
+		f.svc.schedule(t.Context())
+		select {
+		case j := <-f.svc.jobs:
+			_ = f.svc.Assess(t.Context(), j.tunnelID, j.trigger, time.Now())
+		default:
+		}
+	}
+	run()
+	f.log(t, refusedLine)
+	run()
+	run()
 	if got := f.runs(t); len(got) != 1 || got[0].Trigger != TriggerSchedule {
-		t.Errorf("runs = %+v, want one from the schedule", got)
+		t.Fatalf("runs = %+v, want one until the interval is over", got)
+	}
+	at, err := f.next(t)
+	if want := f.runs(t)[0].CreatedAt.Add(interval); err != nil || !at.Equal(want) {
+		t.Errorf("next = %s, %v, want %s", at, err, want)
+	}
+
+	f.svc.cfg.Interval = 0
+	if _, err := f.next(t); !errors.Is(err, ErrNoSchedule) {
+		t.Errorf("switched off: error = %v, want %v", err, ErrNoSchedule)
+	}
+}
+
+// Only what is new is worth a request, however long ago the last one was.
+func TestScheduleSkipsWhatIsKnown(t *testing.T) {
+	f := newFixture(t, Config{Interval: time.Hour}, func(int) (int, string) { return 200, reply(soundAnswer, 1, 1) })
+	f.log(t, refusedLine)
+	if err := f.svc.Assess(t.Context(), testTunnel, TriggerSchedule, time.Now().Add(-48*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.Assess(t.Context(), testTunnel, TriggerSchedule, time.Now()); !errors.Is(err, ErrNothingNew) || f.requests.Load() != 1 {
+		t.Errorf("error = %v after %d requests, want nothing new", err, f.requests.Load())
+	}
+}
+
+func TestScheduleLeavesOutTunnelsWithoutLogs(t *testing.T) {
+	f := newFixture(t, Config{Interval: time.Hour}, func(int) (int, string) { return 200, "" })
+	f.svc.logs = tunnellog.NewRecorder(nil, f.st, tunnellog.Config{Tunnels: []string{"another"}}, nil, slog.New(slog.DiscardHandler))
+	if _, err := f.next(t); !errors.Is(err, ErrNotCovered) {
+		t.Errorf("error = %v, want %v", err, ErrNotCovered)
+	}
+}
+
+func TestScheduleBacksOffAfterFailures(t *testing.T) {
+	f := newFixture(t, Config{Interval: 6 * time.Hour}, func(n int) (int, string) {
+		if n <= 9 {
+			return 500, ""
+		}
+		return 200, reply(soundAnswer, 1, 1)
+	})
+	f.log(t, refusedLine)
+	at := time.Now().Add(-7 * 24 * time.Hour).Truncate(time.Second)
+	for _, want := range []time.Duration{15 * time.Minute, 30 * time.Minute, time.Hour, 2 * time.Hour, 4 * time.Hour, 8 * time.Hour,
+		16 * time.Hour, 24 * time.Hour, 24 * time.Hour, 6 * time.Hour} {
+		if err := f.svc.Assess(t.Context(), testTunnel, TriggerSchedule, at); err != nil {
+			t.Fatal(err)
+		}
+		next, err := f.next(t)
+		if err != nil || next.Sub(at) != want {
+			t.Errorf("after request %d: wait %s (err %v), want %s", f.requests.Load(), next.Sub(at), err, want)
+		}
+		at = next
+	}
+
+	// An assessment from the future is one from a wrong clock.
+	if err := f.st.AddInsightRun(t.Context(), store.InsightRun{TunnelID: testTunnel, CreatedAt: time.Now().AddDate(1, 0, 0), Status: store.InsightOK}); err != nil {
+		t.Fatal(err)
+	}
+	if next, err := f.next(t); err != nil || next.After(time.Now()) {
+		t.Errorf("next = %s, %v, want no wait for a wrong clock", next, err)
+	}
+}
+
+// The first tunnels must not take all places in the queue every time.
+func TestScheduleReachesEveryTunnel(t *testing.T) {
+	f := newFixture(t, Config{Interval: time.Hour}, func(int) (int, string) { return 200, "" })
+	const count = 150
+	var tunnels []store.Tunnel
+	for i := range count {
+		tunnels = append(tunnels, store.Tunnel{ID: fmt.Sprintf("t%03d", i), Name: fmt.Sprintf("n%03d", i), Status: "healthy"})
+	}
+	if _, err := f.st.SaveTunnels(t.Context(), tunnels, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for range 3 {
+		f.svc.schedule(t.Context())
+		for len(f.svc.jobs) > 0 {
+			id := (<-f.svc.jobs).tunnelID
+			seen[id] = true
+			delete(f.svc.running, id)
+		}
+	}
+	if len(seen) != count {
+		t.Errorf("reached %d tunnels in three rounds, want all %d", len(seen), count)
+	}
+}
+
+// When a problem stops, that is news too. Otherwise its advice would stay until
+// the message is deleted.
+func TestAProblemThatStoppedIsNews(t *testing.T) {
+	f := newFixture(t, Config{}, func(int) (int, string) { return 200, reply(soundAnswer, 1, 1) })
+	f.log(t, refusedLine)
+	for i, tt := range []struct {
+		after time.Duration
+		want  error
+	}{{0, nil}, {time.Hour, ErrNothingNew}, {30 * time.Hour, nil}, {40 * time.Hour, ErrNothingNew}} {
+		if err := f.svc.Assess(t.Context(), testTunnel, TriggerSchedule, time.Now().Add(tt.after)); !errors.Is(err, tt.want) {
+			t.Errorf("attempt %d: error = %v, want %v", i+1, err, tt.want)
+		}
+	}
+}
+
+// Somebody who has fixed a problem may ask again, even if there is no news yet.
+func TestTheButtonRepeatsAfterAWhile(t *testing.T) {
+	f := newFixture(t, Config{}, func(int) (int, string) { return 200, reply(soundAnswer, 1, 1) })
+	f.log(t, refusedLine)
+	now := time.Now()
+	for i, tt := range []struct {
+		trigger string
+		after   time.Duration
+		want    error
+	}{{TriggerManual, 0, nil}, {TriggerManual, 30 * time.Minute, ErrNothingNew}, {TriggerSchedule, 2 * time.Hour, ErrNothingNew}, {TriggerManual, 2 * time.Hour, nil}} {
+		if err := f.svc.Assess(t.Context(), testTunnel, tt.trigger, now.Add(tt.after)); !errors.Is(err, tt.want) {
+			t.Errorf("attempt %d: error = %v, want %v", i+1, err, tt.want)
+		}
+	}
+}
+
+// Advice about a problem that is gone must not stay on the page.
+func TestAssessClearsAdviceWithoutARequest(t *testing.T) {
+	f := newFixture(t, Config{}, func(int) (int, string) { return 200, reply(soundAnswer, 1, 1) })
+	f.log(t, refusedLine)
+	if err := f.svc.Assess(t.Context(), testTunnel, TriggerSchedule, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.PruneLogs(t.Context(), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []error{nil, ErrNothing} {
+		if err := f.svc.Assess(t.Context(), testTunnel, TriggerSchedule, time.Now()); !errors.Is(err, want) {
+			t.Errorf("attempt %d: error = %v, want %v", i+1, err, want)
+		}
+	}
+	if got := f.runs(t); len(got) != 2 || len(Decode(got[0])) != 0 || got[0].Model != "" || f.requests.Load() != 1 {
+		t.Errorf("runs = %+v after %d requests, want an empty one written by CFTM", got, f.requests.Load())
 	}
 }

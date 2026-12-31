@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"time"
 )
 
@@ -36,11 +35,14 @@ type InsightRun struct {
 	Coverage     float64
 	InputTokens  int
 	OutputTokens int
-	CostMicros   int64
 }
 
 // maxInsightRuns is how many assessments of a tunnel stay readable.
 const maxInsightRuns = 30
+
+// lastGoodRun selects the assessment the page shows. A series of failures must
+// not push it out.
+const lastGoodRun = `COALESCE((SELECT MAX(id) FROM insight_runs WHERE tunnel_id = ? AND status = 'ok'), 0)`
 
 // AddInsightRun stores an assessment and drops the oldest beyond the limit.
 func (s *Store) AddInsightRun(ctx context.Context, r InsightRun) error {
@@ -48,27 +50,31 @@ func (s *Store) AddInsightRun(ctx context.Context, r InsightRun) error {
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO insight_runs (tunnel_id, created_at, trigger, model, status, error, assessment,
 				recommendations, discarded, payload, digest, log_lines, log_patterns, data_since, coverage,
-				input_tokens, output_tokens, cost_micros)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				input_tokens, output_tokens)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			r.TunnelID, toUnix(r.CreatedAt), r.Trigger, r.Model, r.Status, r.Error, r.Assessment,
 			r.Recommendations, r.Discarded, r.Payload, r.Digest, r.LogLines, r.LogPatterns, toUnix(r.DataSince), r.Coverage,
-			r.InputTokens, r.OutputTokens, r.CostMicros); err != nil {
+			r.InputTokens, r.OutputTokens); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx,
 			`DELETE FROM insight_runs WHERE tunnel_id = ? AND id NOT IN
-				(SELECT id FROM insight_runs WHERE tunnel_id = ? ORDER BY id DESC LIMIT ?)`,
-			r.TunnelID, r.TunnelID, maxInsightRuns)
+				(SELECT id FROM insight_runs WHERE tunnel_id = ? ORDER BY id DESC LIMIT ?)
+				AND id <> `+lastGoodRun,
+			r.TunnelID, r.TunnelID, maxInsightRuns, r.TunnelID)
 		return err
 	})
 }
 
-// InsightRuns returns the assessments of a tunnel, newest first.
+// InsightRuns returns the newest assessments of a tunnel, newest first. The last
+// one that worked is always among them, even beyond the limit.
 func (s *Store) InsightRuns(ctx context.Context, tunnelID string, limit int) ([]InsightRun, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, tunnel_id, created_at, trigger, model, status, error, assessment, recommendations,
-			discarded, payload, digest, log_lines, log_patterns, data_since, coverage, input_tokens, output_tokens, cost_micros
-		 FROM insight_runs WHERE tunnel_id = ? ORDER BY id DESC LIMIT ?`, tunnelID, limit)
+			discarded, payload, digest, log_lines, log_patterns, data_since, coverage, input_tokens, output_tokens
+		 FROM insight_runs WHERE tunnel_id = ? AND (id IN
+			(SELECT id FROM insight_runs WHERE tunnel_id = ? ORDER BY id DESC LIMIT ?) OR id = `+lastGoodRun+`)
+		 ORDER BY id DESC`, tunnelID, tunnelID, limit, tunnelID)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +88,7 @@ func (s *Store) InsightRuns(ctx context.Context, tunnelID string, limit int) ([]
 		)
 		if err := rows.Scan(&r.ID, &r.TunnelID, &created, &r.Trigger, &r.Model, &r.Status, &r.Error, &r.Assessment,
 			&r.Recommendations, &r.Discarded, &r.Payload, &r.Digest, &r.LogLines, &r.LogPatterns, &since, &r.Coverage,
-			&r.InputTokens, &r.OutputTokens, &r.CostMicros); err != nil {
+			&r.InputTokens, &r.OutputTokens); err != nil {
 			return nil, err
 		}
 		r.CreatedAt, r.DataSince = fromUnix(created), fromUnix(since)
@@ -99,41 +105,24 @@ func (s *Store) LatestInsightID(ctx context.Context, tunnelID string) (int64, er
 	return id, err
 }
 
-// ReserveSpending books an amount for the month unless that would exceed the
-// limit. Booking before the request keeps the limit even if the process dies in
-// between.
-func (s *Store) ReserveSpending(ctx context.Context, month string, micros, limit int64) (bool, error) {
-	ok := false
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO insight_spending (month) VALUES (?) ON CONFLICT(month) DO NOTHING`, month); err != nil {
-			return err
-		}
-		res, err := tx.ExecContext(ctx,
-			`UPDATE insight_spending SET runs = runs + 1, cost_micros = cost_micros + ?
-			 WHERE month = ? AND cost_micros + ? <= ?`, micros, month, micros, limit)
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		ok = n == 1
-		return err
-	})
-	return ok, err
-}
-
-// AdjustSpending corrects a reservation once the real amount is known.
-func (s *Store) AdjustSpending(ctx context.Context, month string, delta int64) error {
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE insight_spending SET cost_micros = MAX(cost_micros + ?, 0) WHERE month = ?`, delta, month)
-	return err
-}
-
-// Spending returns what was booked in a month.
-func (s *Store) Spending(ctx context.Context, month string) (micros int64, runs int, err error) {
-	err = s.db.QueryRowContext(ctx,
-		`SELECT cost_micros, runs FROM insight_spending WHERE month = ?`, month).Scan(&micros, &runs)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, 0, nil
+// ReserveInsightRun counts a request to the model unless the day already has as
+// many as allowed. Counting before the request keeps the limit even if the
+// process dies in between.
+func (s *Store) ReserveInsightRun(ctx context.Context, day string, limit int) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO insight_days (day, runs) VALUES (?, 1)
+		 ON CONFLICT(day) DO UPDATE SET runs = runs + 1 WHERE runs < ?`, day, limit)
+	if err != nil {
+		return false, err
 	}
-	return micros, runs, err
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// InsightRunsOn returns how many requests were counted for a day.
+func (s *Store) InsightRunsOn(ctx context.Context, day string) (int, error) {
+	var runs int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COALESCE((SELECT runs FROM insight_days WHERE day = ?), 0)`, day).Scan(&runs)
+	return runs, err
 }

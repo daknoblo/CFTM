@@ -35,7 +35,7 @@ The user message is a JSON object with facts that were measured and counted by a
 
 Write plain, simple English for somebody who runs services at home or in a small company.
 
-"assessment": two or three sentences on the overall state. Name what matters most. If nothing is wrong, say so.
+"assessment": one short sentence, at most two, on the overall state. Name what matters most. If nothing is wrong, say so.
 
 "recommendations": the problems worth acting on, most urgent first, at most eight. Combine evidence with the same cause into one. Leave out anything that is harmless or already over. An empty list is a good answer. For each:
 - "urgency": "critical" if a service is down for visitors now, "warning" if it needs attention soon, "info" for an improvement.
@@ -49,7 +49,7 @@ Rules:
 - Use only hostnames, services, ports and versions that appear in the data.
 - Do not write links, web addresses or IP addresses. Do not suggest downloading, deleting or uninstalling anything or running scripts.
 - "[loopback]", "[private-ip]", "[public-ip]", "[host]", "[id]" and "[text]" stand for values that were removed. Do not guess them.
-- log_recording says how much of the time was recorded. In the silent and unconfirmed part it is unknown whether anything was logged. If little was recorded, do not conclude that a problem is over because it is not in the log.`
+- log_recording says how much of the time was recorded. Recording pauses on purpose, so reaching the planned part is complete and no problem. Do not mention it. In the silent and unconfirmed part it is unknown whether anything was logged. If little was recorded, do not conclude that a problem is over because it is not in the log.`
 
 // answerSchema is what the service is asked to enforce. The answer is checked
 // again here, because not every model follows it.

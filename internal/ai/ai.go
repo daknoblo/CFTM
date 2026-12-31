@@ -32,11 +32,7 @@ var (
 	ErrUnavailable   = errors.New("the AI service did not answer")
 	ErrRefused       = errors.New("the AI service rejected the request")
 	ErrTruncated     = errors.New("the answer did not fit into the output limit")
-	ErrLimit         = errors.New("the model accepts no output limit, so its cost could not be bounded")
-
-	// ErrMaybeBilled is joined to an error if the model may have worked on the
-	// question although no answer arrived.
-	ErrMaybeBilled = errors.New("the request may have been charged")
+	ErrLimit         = errors.New("the model accepts no limit for its answer")
 )
 
 // Config selects a model.
@@ -177,13 +173,12 @@ type Question struct {
 	Schema       map[string]any
 }
 
-// Answer is what a model said and what it took. Metered is false if the service
-// did not report the tokens.
+// Answer is what a model said and what it took. The tokens are 0 if the service
+// did not report them.
 type Answer struct {
 	Text                      string
 	Model                     string
 	InputTokens, OutputTokens int
-	Metered                   bool
 }
 
 // Ask sends a question. An answer that cannot be used still reports its tokens.

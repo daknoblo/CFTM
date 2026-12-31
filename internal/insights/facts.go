@@ -28,7 +28,7 @@ import (
 // Window is the period recent figures refer to.
 const Window = 24 * time.Hour
 
-// Limits of a request. They bound its size and therefore its cost.
+// Limits of a request. They bound its size.
 const (
 	maxLogEvidence     = 25
 	maxFindingEvidence = 15
@@ -65,7 +65,9 @@ type Input struct {
 	Patterns      []store.LogPattern
 	LogsEnabled   bool
 	Coverage      tunnellog.Coverage
-	Now           time.Time
+	// PlannedShare is the part of the time that is recorded if all goes well.
+	PlannedShare float64
+	Now          time.Time
 	// SendHostnames keeps names. Without it every name is replaced by a number.
 	SendHostnames bool
 }
@@ -144,6 +146,7 @@ type wirePayload struct {
 
 type wireRecording struct {
 	Enabled bool `json:"enabled"`
+	Planned int  `json:"percent_planned_by_the_operator"`
 	Percent int  `json:"percent_of_last_24h_recorded"`
 	Silent  int  `json:"percent_of_last_24h_silent_and_unconfirmed"`
 	Partial bool `json:"counts_are_lower_bounds"`
@@ -178,7 +181,7 @@ func Build(in Input) Facts {
 	payload := wirePayload{
 		Now: stamp(in.Now), Tunnel: private(in.Tunnel.Name), Status: scrub.Printable(in.Tunnel.Status, 20),
 		Latest: scrub.Printable(in.LatestRelease, 20), Evidence: []wireEvidence{}, Ingress: []wireRule{}, Cloudflared: []string{},
-		Recording: wireRecording{Enabled: in.LogsEnabled, Percent: int(in.Coverage.Share * 100), Silent: int(in.Coverage.SilentShare * 100), Partial: in.Coverage.Share < 1 || in.Coverage.Bursts > 0},
+		Recording: wireRecording{Enabled: in.LogsEnabled, Planned: int(in.PlannedShare * 100), Percent: int(in.Coverage.Share * 100), Silent: int(in.Coverage.SilentShare * 100), Partial: in.Coverage.Share < 1 || in.Coverage.Bursts > 0},
 		Reference: wireReference{EdgePort: 7844, OriginDownStatus: 502, NoConnectorError: 1033, ExpectedConnection: collector.ExpectedConnections},
 	}
 	for _, c := range in.Connectors {
@@ -208,18 +211,14 @@ func Build(in Input) Facts {
 		// Stored text was scrubbed before. Once more costs nothing and covers rows
 		// written by an older version.
 		label, _ := tunnellog.Describe(p.Category)
-		topic := p.Category
-		if topic == tunnellog.CategoryOther || topic == tunnellog.CategoryEdge {
-			// These cover unrelated problems, which must not be muted together.
-			topic += "_" + p.Fingerprint
-		}
+		topic := topicOf(p)
 		add(fmt.Sprintf("L%d", i+1), wireEvidence{
 			Category: p.Category, Level: p.Level, Message: private(p.Template), Service: service(p.Service),
 			Total: p.Count, Recent: &p.Recent, First: stamp(p.FirstSeen), Last: stamp(p.LastSeen),
 		}, Evidence{
 			Kind: KindLog, Text: label + ": " + p.Template, Hostname: p.Hostname, Service: p.Service,
 			Count: p.Count, Recent: p.Recent, FirstSeen: p.FirstSeen, LastSeen: p.LastSeen, topic: topic,
-		}, p.Fingerprint, p.Count)
+		}, p.Fingerprint, p.Count, p.Recent > 0)
 	}
 
 	for i, finding := range in.Findings {
@@ -289,6 +288,18 @@ func Build(in Input) Facts {
 	f.Digest = hex.EncodeToString(sum[:12])
 	return f
 }
+
+// topicOf names the problem behind a log message.
+func topicOf(p store.LogPattern) string {
+	if p.Category == tunnellog.CategoryOther || p.Category == tunnellog.CategoryEdge {
+		// These cover unrelated problems, which must not be muted together.
+		return p.Category + "_" + p.Fingerprint
+	}
+	return p.Category
+}
+
+// MuteCode is the code of a recommendation about nothing but this message.
+func MuteCode(p store.LogPattern) string { return MutePrefix + topicOf(p) }
 
 // rankPatterns puts errors before warnings and recent before old.
 func rankPatterns(patterns []store.LogPattern) []store.LogPattern {

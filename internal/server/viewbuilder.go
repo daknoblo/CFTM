@@ -200,6 +200,9 @@ func probeSummary(snap snapshot, rules []store.IngressRule) web.Probes {
 	return out
 }
 
+// probeFailed is the rank from which on a check counts as failed.
+const probeFailed = 3
+
 // probeClassRank orders probe classes so the most serious one wins.
 func probeClassRank(class string) int {
 	switch class {
@@ -492,7 +495,7 @@ func (s *Server) tunnelDetail(ctx context.Context, id, hostname string) (web.Tun
 		return web.TunnelDetail{}, false, err
 	}
 	detail.Origins, _ = s.originSummary(ctx, hostnameSet(snap.ingress[id]))
-	if detail.Insights, err = s.tunnelInsights(ctx, tunnel); err != nil {
+	if detail.Insights, err = s.tunnelInsights(ctx, snap, tunnel); err != nil {
 		return web.TunnelDetail{}, false, err
 	}
 	if rules := snap.ingress[id]; len(rules) > 0 {

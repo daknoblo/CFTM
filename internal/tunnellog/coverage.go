@@ -39,7 +39,8 @@ const openGrace = 30 * time.Second
 // CoverageOf works out what was recorded. A moment counts as recorded only if
 // every connector known to have run then had an open session: a request may
 // arrive through any of them. Rows without a length mark an attempt that failed
-// or the moment recording stopped.
+// or the moment recording stopped. Sessions from before the window explain why it
+// begins with a gap.
 func CoverageOf(sessions []store.LogSession, connectors []store.Connector, from, to time.Time) Coverage {
 	c := Coverage{Window: Span{from, to}}
 	open, confirmed := map[string][]Span{}, map[string][]Span{}
@@ -49,8 +50,10 @@ func CoverageOf(sessions []store.LogSession, connectors []store.Connector, from,
 		if s.EndReason == "" && to.Sub(s.EndedAt) < openGrace {
 			s.EndedAt = to
 		}
-		c.Lines += s.Lines
-		c.Bursts += s.Bursts
+		if s.EndedAt.After(from) {
+			c.Lines += s.Lines
+			c.Bursts += s.Bursts
+		}
 		span := Span{s.StartedAt, s.EndedAt}
 		open[s.ConnectorID] = append(open[s.ConnectorID], span)
 		confirmed[s.ConnectorID] = append(confirmed[s.ConnectorID], Span{s.StartedAt, s.ConfirmedAt})

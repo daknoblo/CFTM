@@ -93,13 +93,12 @@ services:
       - CFTM_AI_API_KEY=${CFTM_AI_API_KEY:-}
       # Empty selects the most current deployment in Azure.
       - CFTM_AI_MODEL=
-      # For example 24h. Only tunnels with new data are assessed.
-      - CFTM_AI_INTERVAL=off
+      # How often tunnels with something new are assessed, at least 1h. "off"
+      # leaves it to the button.
+      - CFTM_AI_INTERVAL=6h
       - CFTM_AI_SEND_HOSTNAMES=true
-      # USD per month and per million tokens. Set the prices of your model.
-      - CFTM_AI_MONTHLY_BUDGET=5
-      - CFTM_AI_PRICE_INPUT=10
-      - CFTM_AI_PRICE_OUTPUT=50
+      # A safeguard against loops.
+      - CFTM_AI_MAX_PER_DAY=100
       - CFTM_AI_MAX_OUTPUT_TOKENS=6000
     volumes:
       - cftm-data:/appdata

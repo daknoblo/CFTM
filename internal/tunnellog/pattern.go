@@ -29,6 +29,33 @@ const (
 	CategoryOther       = "other"
 )
 
+// Meaning is what a message says about the service, whatever level cloudflared
+// logs it at.
+type Meaning string
+
+// Meanings, worst first.
+const (
+	// MeaningOutage: whoever made the request got an error.
+	MeaningOutage Meaning = "outage"
+	// MeaningTrouble: some requests or connections failed.
+	MeaningTrouble  Meaning = "trouble"
+	MeaningUnknown  Meaning = "unknown"
+	MeaningHarmless Meaning = "harmless"
+)
+
+// MeaningOf says how a category is to be taken.
+func MeaningOf(category string) Meaning {
+	switch category {
+	case CategoryRefused, CategoryUnreachable, CategoryDNS, CategoryTLS:
+		return MeaningOutage
+	case CategoryTimeout, CategoryReset, CategoryEOF, CategoryEdgeTimeout, CategoryEdge:
+		return MeaningTrouble
+	case CategoryCanceled:
+		return MeaningHarmless
+	}
+	return MeaningUnknown
+}
+
 // descriptions explain a category without a model.
 var descriptions = map[string][2]string{
 	CategoryRefused:     {"Service not running", "Nothing accepts connections on that address and port. The service is stopped or listens elsewhere."},
@@ -271,6 +298,9 @@ func classify(text string, request bool) string {
 	}
 	if !request {
 		switch {
+		case has("canceled by remote"):
+			// The edge passes on that the visitor gave up.
+			return CategoryCanceled
 		case has("no recent network activity", "failed to dial to edge with quic", "Failed to dial a quic connection", "UDP to port 7844"):
 			return CategoryEdgeTimeout
 		case has("edge", "tunnel", "Tunnel", "Connection terminated", "Unable to establish connection", "quic", "QUIC"):

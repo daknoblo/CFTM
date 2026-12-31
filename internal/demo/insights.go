@@ -56,6 +56,9 @@ var demoLogs = map[string][]demoLine{
 		{6, 60, request(0, "http://127.0.0.1:3000", "Incoming request ended abruptly: context canceled")},
 		{1, 9, request(2, "http://127.0.0.1:1080", originDown+"dial tcp 127.0.0.1:1080: i/o timeout")},
 	},
+	tunnelOffice: {
+		{3, 50, request(0, "http://127.0.0.1:8090", "Incoming request ended abruptly: context canceled")},
+	},
 }
 
 // SeedInsights fills three days of log patterns and starts the real recorder
@@ -85,7 +88,7 @@ func SeedInsights(ctx context.Context, st *store.Store, coll *collector.Collecto
 		return nil, nil, nil, err
 	}
 	service := insights.New(client, st, recorder, insights.Config{
-		MonthlyBudget: 5, PriceInput: 2, PriceOutput: 10, SendHostnames: true,
+		Interval: 6 * time.Hour, MaxPerDay: 100, SendHostnames: true,
 	}, log)
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -111,7 +114,7 @@ func SeedInsights(ctx context.Context, st *store.Store, coll *collector.Collecto
 // Assess writes yesterday's and today's assessment through the production path.
 func Assess(ctx context.Context, st *store.Store, service *insights.Service) error {
 	now := time.Now()
-	for _, id := range []string{tunnelHome, tunnelEdge} {
+	for _, id := range []string{tunnelHome, tunnelEdge, tunnelOffice} {
 		if err := service.Assess(ctx, id, insights.TriggerSchedule, now.Add(-24*time.Hour)); err != nil {
 			return fmt.Errorf("assess %s: %w", id, err)
 		}
@@ -119,10 +122,15 @@ func Assess(ctx context.Context, st *store.Store, service *insights.Service) err
 	if err := backfillLogs(ctx, st, now, 24, 0); err != nil {
 		return fmt.Errorf("backfill logs: %w", err)
 	}
-	for _, id := range []string{tunnelHome, tunnelEdge} {
+	for _, id := range []string{tunnelHome, tunnelEdge, tunnelOffice} {
 		if err := service.Assess(ctx, id, insights.TriggerSchedule, now); err != nil {
 			return fmt.Errorf("assess %s: %w", id, err)
 		}
+	}
+	// The token belongs to no tunnel, so every one of them reports it.
+	if err := st.IgnoreFinding(ctx, store.FindingRef{Code: collector.FindingTokenExpiring, TunnelID: tunnelOffice},
+		"Access service token \"ci-pipeline\" expires soon", now); err != nil {
+		return fmt.Errorf("mute finding: %w", err)
 	}
 	return st.IgnoreFinding(ctx, store.FindingRef{
 		Code: insights.MutePrefix + tunnellog.CategoryCanceled, TunnelID: tunnelHome, Hostname: "photos.example.com",
@@ -132,7 +140,7 @@ func Assess(ctx context.Context, st *store.Store, service *insights.Service) err
 // backfillLogs records the hours between from and to hours ago in sessions with
 // pauses, the way the recorder would have.
 func backfillLogs(ctx context.Context, st *store.Store, now time.Time, from, to int) error {
-	for tunnelID, connectorID := range map[string]string{tunnelHome: connectorHome, tunnelEdge: connectorEdge} {
+	for tunnelID, connectorID := range map[string]string{tunnelHome: connectorHome, tunnelEdge: connectorEdge, tunnelOffice: connectorOffice} {
 		rules, err := st.Ingress(ctx, tunnelID)
 		if err != nil {
 			return err
@@ -243,7 +251,10 @@ func (scriptedModel) RoundTrip(r *http.Request) (*http.Response, error) {
 		"The service accepts no connection in time. It may be overloaded or starting.",
 		"Check the load of the host and the log of the mail service.")
 
-	assessment := "The tunnel works. One service was slow at times."
+	assessment := "The tunnel works and nothing needs attention."
+	if len(ids(func(c, _ string) bool { return c == tunnellog.CategoryTimeout })) > 0 {
+		assessment = "The tunnel works, but one service was slow at times."
+	}
 	if len(ids(func(c, _ string) bool { return c == tunnellog.CategoryRefused })) > 0 {
 		assessment = "One service is down for visitors: nothing answers behind media.example.com. The tunnel itself runs, but its connection to Cloudflare is not stable."
 	}

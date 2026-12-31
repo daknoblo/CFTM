@@ -130,6 +130,7 @@ func backfillHistory(ctx context.Context, st *store.Store, now time.Time) error 
 			{ID: tunnelEdge, Name: "edge-frankfurt", Status: edgeStatusAt(at, now, rng)},
 			{ID: tunnelHome, Name: "home-lab", Status: homeStatusAt(at, now)},
 			{ID: tunnelLab, Name: "staging", Status: labStatusAt(at, now)},
+			{ID: tunnelOffice, Name: "office", Status: cloudflare.StatusHealthy},
 		}
 		if _, err := st.SaveTunnels(ctx, snapshot, at); err != nil {
 			return err

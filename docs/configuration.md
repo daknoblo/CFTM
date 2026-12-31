@@ -233,11 +233,9 @@ permission and puts load on the machines that run `cloudflared`.
 | `CFTM_AI_ENDPOINT` | — | OpenAI-compatible service, for example `https://api.example.com/v1`; only used without the `AZURE_` variables |
 | `CFTM_AI_API_KEY` | — | Key for `CFTM_AI_ENDPOINT` |
 | `CFTM_AI_MODEL` | — | Deployment, `account/deployment` or model name; empty selects the most current one in Azure |
-| `CFTM_AI_INTERVAL` | `off` | Assess every tunnel this often if there is new data, at least `1h` |
+| `CFTM_AI_INTERVAL` | `6h` with `CFTM_LOGS_ENABLED`, otherwise `off` | Assess every recorded tunnel this often if there is something new, at least `1h`; `off` leaves it to the button |
 | `CFTM_AI_SEND_HOSTNAMES` | `true` | `false` replaces tunnel, host and service names by numbers |
-| `CFTM_AI_MONTHLY_BUDGET` | `5` | Most that may be spent per calendar month (UTC), in USD |
-| `CFTM_AI_PRICE_INPUT` | `10` | Price of a million input tokens in USD |
-| `CFTM_AI_PRICE_OUTPUT` | `50` | Price of a million output tokens in USD |
+| `CFTM_AI_MAX_PER_DAY` | `100` | Most assessments per day (UTC), as a safeguard against loops |
 | `CFTM_AI_MAX_OUTPUT_TOKENS` | `6000` | Longest answer including reasoning, at least `500` |
 
 ## Request origins
