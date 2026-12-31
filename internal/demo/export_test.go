@@ -77,3 +77,13 @@ func TestRewriteNeutralizesTheInteractiveParts(t *testing.T) {
 		t.Errorf("surrounding markup must survive, got: %s", got)
 	}
 }
+
+func TestRewriteKeepsAnchors(t *testing.T) {
+	got := rewrite(`<a href="/tunnels/x#insights">x</a>`, "/CFTM")
+	if want := `href="/CFTM/tunnels/x/#insights"`; !strings.Contains(got, want) {
+		t.Errorf("rewrite() = %s, want it to contain %s", got, want)
+	}
+	if err := checkLinks(map[string]string{"/": got}, map[string]bool{"/CFTM/tunnels/x/": true}, "/CFTM"); err != nil {
+		t.Errorf("checkLinks() = %v, want nil", err)
+	}
+}

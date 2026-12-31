@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/daknoblo/CFTM/internal/collector"
+	"github.com/daknoblo/CFTM/internal/insights"
 	"github.com/daknoblo/CFTM/internal/prober"
 	"github.com/daknoblo/CFTM/internal/store"
 	"github.com/daknoblo/CFTM/internal/web"
@@ -247,8 +248,8 @@ func visibleFindings(findings []collector.Finding, tunnelID string, ignored map[
 
 // mutedFor lists what is muted for one tunnel. It reads the stored rows rather
 // than the live evaluation, so a finding whose cause has gone away can still be
-// un-muted.
-func (s *Server) mutedFor(ctx context.Context, tunnelID string) []web.Finding {
+// un-muted. Muted recommendations share the table but are listed on their own.
+func (s *Server) mutedFor(ctx context.Context, tunnelID string, recommendations bool) []web.Finding {
 	ignored, err := s.store.IgnoredFindings(ctx)
 	if err != nil {
 		s.log.Warn("reading muted findings failed", "tunnel", tunnelID, "err", err)
@@ -257,7 +258,7 @@ func (s *Server) mutedFor(ctx context.Context, tunnelID string) []web.Finding {
 
 	var out []web.Finding
 	for _, f := range ignored {
-		if f.TunnelID != tunnelID {
+		if f.TunnelID != tunnelID || strings.HasPrefix(f.Code, insights.MutePrefix) != recommendations {
 			continue
 		}
 		out = append(out, web.Finding{
@@ -453,7 +454,7 @@ func (s *Server) tunnelDetail(ctx context.Context, id, hostname string) (web.Tun
 	card := s.buildCard(ctx, snap, tunnel)
 	detail := web.TunnelDetail{
 		Card:       card,
-		Ignored:    s.mutedFor(ctx, id),
+		Ignored:    s.mutedFor(ctx, id, false),
 		TunType:    tunnel.TunType,
 		ConfigSrc:  tunnel.ConfigSrc,
 		Remote:     tunnel.RemoteConfig,
@@ -491,6 +492,9 @@ func (s *Server) tunnelDetail(ctx context.Context, id, hostname string) (web.Tun
 		return web.TunnelDetail{}, false, err
 	}
 	detail.Origins, _ = s.originSummary(ctx, hostnameSet(snap.ingress[id]))
+	if detail.Insights, err = s.tunnelInsights(ctx, tunnel); err != nil {
+		return web.TunnelDetail{}, false, err
+	}
 	if rules := snap.ingress[id]; len(rules) > 0 {
 		detail.ConfigVer = rules[0].ConfigVersion
 	}

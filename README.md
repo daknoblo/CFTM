@@ -30,6 +30,11 @@ latest probe result.
 
 ![Ingress](docs/screenshots/ingress.png)
 
+**Insights** — log patterns and checks of a tunnel, explained by a model and
+backed by evidence that CFTM counted.
+
+![Insights](docs/screenshots/insights.png)
+
 **Access audit** — what is protected, by which policy, and when the service
 tokens expire.
 
@@ -53,6 +58,9 @@ tokens expire.
   `originRequest` settings.
 - **Access audit** — which hostnames have no Access application, which policies
   allow bypass or a service token, and when service tokens expire.
+- **Insights** — optional: what the live logs of a tunnel complain about, as
+  counted patterns, and a short assessment with recommendations by a language
+  model of your choice. See [docs/tunnel-insights.md](docs/tunnel-insights.md).
 - **Event log** — status transitions, connectors coming and going,
   configuration changes and `cloudflared` version changes.
 
@@ -88,12 +96,16 @@ or Access configuration.
 | Account : Notifications | Read (optional) |
 | Account : Access: Audit Logs | Read (optional) |
 
+Recording tunnel logs is the exception: Cloudflare requires Cloudflare Tunnel :
+Edit for it, on this token or on a second one. It is off by default.
+
 See [docs/cloudflare-token.md](docs/cloudflare-token.md).
 
 ## Documentation
 
 - [Installation](docs/installation.md)
 - [Configuration](docs/configuration.md)
+- [Tunnel insights](docs/tunnel-insights.md)
 - [Architecture](docs/architecture.md)
 - [Development](docs/development.md)
 - [Cloudflare API token](docs/cloudflare-token.md)

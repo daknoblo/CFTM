@@ -19,6 +19,11 @@ const (
 	tunnelLab  = "b27a6f04-91d5-4c3e-8f17-2a6c5e0b9d84"
 )
 
+const (
+	connectorEdge = "5e0a7d34-6c1f-4b92-8a3e-91d27c4f60b8"
+	connectorHome = "d94b1f62-3a87-4e05-b7c9-08f5e2a6137d"
+)
+
 // Handler serves the subset of the Cloudflare API that the collector uses. The
 // demo runs the real collector against it, so the fixtures can never drift from
 // what the production code path expects.
@@ -202,8 +207,12 @@ func rfc3339(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 
 func tunnels(now time.Time) []map[string]any {
 	conn := func(uuid, colo, origin string, opened time.Time) map[string]any {
+		connector := connectorEdge
+		if origin == "198.51.100.42" {
+			connector = connectorHome
+		}
 		return map[string]any{
-			"uuid": uuid, "client_id": "cn-" + uuid[:4], "colo_name": colo,
+			"uuid": uuid, "client_id": connector, "colo_name": colo,
 			"origin_ip": origin, "opened_at": rfc3339(opened),
 		}
 	}
@@ -247,14 +256,14 @@ func connectors(tunnelID string, now time.Time) []map[string]any {
 	switch tunnelID {
 	case tunnelEdge:
 		return []map[string]any{{
-			"id": "cn-a1b2", "arch": "linux_amd64", "config_version": 14,
+			"id": connectorEdge, "arch": "linux_amd64", "config_version": 14,
 			"version": latestCloudflared, "features": []string{"ha-origin", "quic"},
 			"run_at": rfc3339(now.Add(-19 * 24 * time.Hour)),
 		}}
 	case tunnelHome:
 		return []map[string]any{{
 			// An old cloudflared: the version_drift finding.
-			"id": "cn-a1b2-2", "arch": "linux_arm64", "config_version": 6,
+			"id": connectorHome, "arch": "linux_arm64", "config_version": 6,
 			"version": "2026.1.2", "features": []string{"ha-origin"},
 			"run_at": rfc3339(now.Add(-4 * time.Hour)),
 		}}

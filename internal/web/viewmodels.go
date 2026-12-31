@@ -149,6 +149,8 @@ type TunnelDetail struct {
 	// Origins are the request origins of this tunnel's hostnames.
 	Origins Origins       `json:"origins"`
 	Quality TunnelQuality `json:"quality"`
+	// Insights are the recorded log patterns and the last assessment.
+	Insights Insights `json:"insights"`
 }
 
 // Event is one entry of the event log.

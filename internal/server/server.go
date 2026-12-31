@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/daknoblo/CFTM/internal/collector"
+	"github.com/daknoblo/CFTM/internal/insights"
 	"github.com/daknoblo/CFTM/internal/logbuf"
 	"github.com/daknoblo/CFTM/internal/store"
+	"github.com/daknoblo/CFTM/internal/tunnellog"
 	"github.com/daknoblo/CFTM/internal/version"
 	"github.com/daknoblo/CFTM/internal/web"
 )
@@ -45,6 +47,9 @@ type Config struct {
 
 	OriginsEnabled bool
 
+	// LogsSeparateToken reports that a token of its own is used for log streams.
+	LogsSeparateToken bool
+
 	// ExpectedPublic names hostnames that are published without Access on
 	// purpose, keyed lowercase.
 	ExpectedPublic map[string]bool
@@ -59,6 +64,10 @@ type Server struct {
 	logs      *logbuf.Buffer
 	log       *slog.Logger
 	cfg       Config
+
+	// recorder and insights are nil when the features are off.
+	recorder *tunnellog.Recorder
+	insights *insights.Service
 
 	refreshLimit    throttle
 	refreshAllLimit throttle
@@ -100,6 +109,15 @@ func (s *Server) WithReleaseChecker(c collector.ReleaseChecker) *Server {
 	return s
 }
 
+// WithInsights attaches log recording and assessments, either of which may be nil.
+func (s *Server) WithInsights(recorder *tunnellog.Recorder, service *insights.Service) *Server {
+	s.recorder, s.insights = recorder, service
+	if service != nil {
+		service.SetSource(s)
+	}
+	return s
+}
+
 // Handler returns the fully wired HTTP handler.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -112,6 +130,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /tunnels/{id}", s.handleTunnel)
 	mux.HandleFunc("GET /ingress", s.handleIngress)
 	mux.HandleFunc("GET /audit", s.handleAudit)
+	mux.HandleFunc("GET /insights", s.handleInsights)
 	mux.HandleFunc("GET /events", s.handleEvents)
 	mux.HandleFunc("GET /notifications", s.handleNotifications)
 	mux.HandleFunc("GET /logs", s.handleLogs)
@@ -122,11 +141,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /partials/events", s.handlePartialEvents)
 	mux.HandleFunc("GET /partials/log", s.handlePartialLog)
 	mux.HandleFunc("GET /partials/tunnels/{id}/quality", s.handlePartialQuality)
+	mux.HandleFunc("GET /partials/tunnels/{id}/insights", s.handlePartialInsights)
 
 	mux.HandleFunc("POST /refresh", s.handleRefresh)
 	mux.HandleFunc("POST /refresh-all", s.handleRefreshAll)
 	mux.HandleFunc("POST /findings/ignore", s.handleIgnoreFinding)
 	mux.HandleFunc("POST /findings/restore", s.handleRestoreFinding)
+	mux.HandleFunc("POST /insights/assess", s.handleAssess)
 
 	mux.HandleFunc("GET /api/tunnels", s.handleAPITunnels)
 	mux.HandleFunc("GET /api/tunnels/{id}", s.handleAPITunnel)

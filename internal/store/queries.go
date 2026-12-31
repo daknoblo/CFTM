@@ -624,7 +624,8 @@ func (s *Store) LastPollRun(ctx context.Context) (PollRun, bool, error) {
 	return run, true, nil
 }
 
-// Prune deletes history, probe results, events and poll runs older than cutoff.
+// Prune deletes history, probe results, events, poll runs and assessments older
+// than cutoff. Logs have their own retention, see PruneLogs.
 func (s *Store) Prune(ctx context.Context, cutoff time.Time) error {
 	return s.withTx(ctx, func(tx *sql.Tx) error {
 		for _, stmt := range []string{
@@ -632,6 +633,7 @@ func (s *Store) Prune(ctx context.Context, cutoff time.Time) error {
 			`DELETE FROM probe_results WHERE checked_at < ?`,
 			`DELETE FROM events WHERE ts < ?`,
 			`DELETE FROM poll_runs WHERE started_at < ?`,
+			`DELETE FROM insight_runs WHERE created_at < ?`,
 		} {
 			if _, err := tx.ExecContext(ctx, stmt, toUnix(cutoff)); err != nil {
 				return fmt.Errorf("store: prune: %w", err)

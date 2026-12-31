@@ -89,6 +89,12 @@ func TestLoadInvalidValues(t *testing.T) {
 		{"negative duration", "CFTM_PROBE_TIMEOUT", "-5s", "must be positive"},
 		{"concurrency below floor", "CFTM_PROBE_CONCURRENCY", "0", "at least 1"},
 		{"retention not a number", "CFTM_RETENTION_DAYS", "many", "invalid integer"},
+		{"log level with request headers", "CFTM_LOGS_LEVEL", "debug", "headers and cookies"},
+		{"log session beyond Cloudflare's limit", "CFTM_LOGS_SESSION", "2h", "between 1m and 55m"},
+		{"assessments too often", "CFTM_AI_INTERVAL", "5m", "at least 1h"},
+		{"negative budget", "CFTM_AI_MONTHLY_BUDGET", "-1", "invalid amount"},
+		{"budget without a limit", "CFTM_AI_MONTHLY_BUDGET", "Inf", "invalid amount"},
+		{"budget that is no number", "CFTM_AI_MONTHLY_BUDGET", "NaN", "invalid amount"},
 		{"bool not parsable", "CFTM_PROBE_ENABLED", "yes please", "invalid boolean"},
 	}
 
@@ -176,5 +182,27 @@ func TestHasAccessServiceToken(t *testing.T) {
 				t.Errorf("HasAccessServiceToken() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestInsightsAreOffByDefault(t *testing.T) {
+	setRequired(t)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.LogsEnabled || c.AIEnabled || c.AIInterval != 0 {
+		t.Errorf("logs = %v, ai = %v, interval = %s, want everything off", c.LogsEnabled, c.AIEnabled, c.AIInterval)
+	}
+}
+
+func TestPauseCanBeSwitchedOff(t *testing.T) {
+	for _, v := range []string{"0", "off"} {
+		setRequired(t)
+		t.Setenv("CFTM_LOGS_PAUSE", v)
+		c, err := Load()
+		if err != nil || c.LogsPause != 0 {
+			t.Errorf("CFTM_LOGS_PAUSE=%s: pause = %s, error = %v, want 0", v, c.LogsPause, err)
+		}
 	}
 }

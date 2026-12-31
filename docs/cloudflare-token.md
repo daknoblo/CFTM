@@ -12,7 +12,7 @@ DNS, Access or notifications: a monitor has no reason to hold write access.
 
 | Type | Scope | Permission |
 | --- | --- | --- |
-| Account | Cloudflare Tunnel | Read |
+| Account | Cloudflare Tunnel | Read (Edit for [tunnel insights](#live-logs-optional)) |
 | Account | Access: Apps and Policies | Read |
 | Account | Access: Service Tokens | Read |
 | Account | Notifications | Read (optional) |
@@ -49,6 +49,14 @@ attempts including the non-identity ones a country or IP policy produces, which
 the REST audit log omits. `Zone : Read` only maps a hostname onto its zone.
 
 Restrict **Zone Resources** to the zones CFTM should watch.
+
+### Live logs (optional)
+
+Recording tunnel logs is the one feature that needs more than Read. Cloudflare
+only streams them to a token with **Cloudflare Tunnel : Edit**, which could also
+change tunnels. CFTM has an allow list that keeps it from doing so, and accepts a
+second token in `CFTM_LOGS_API_TOKEN` so the main one can stay read-only. See
+[tunnel-insights.md](tunnel-insights.md#the-permission) before deciding.
 
 The **About** page lists every area of the API with what the token was actually
 allowed to read, so a missing permission is visible rather than guessed at.
